@@ -25,7 +25,7 @@ The extend algorithm deviates from the base algorithm by marking multiple values
 ### Reference Algorithms: Classic and Base
 For comparison, the framework includes classic and base implementations:
 - **Classic Implementation**: Based on @davepl's implementation, using the same defines as the extend version. It includes an 8-bit version and a 64-bit version. Surprisingly, the 8-bit version is two (icore) to four (apple m1) times faster than the 64-bit version on modern processors.
-- **Base Implementation**: Uses functions that set multiples of primes individually and employs the block approach described by Michael Barber in PrimeRust/solution_1.
+- **Base Implementation** (`rogiervandam_other`): Uses functions that set multiples of primes individually. It processes the sieve block by block, and in each block it applies all primes found so far, which makes it a segmented sieve. Because the multiples of a prime are not all cleared before the next prime is sought, it is labelled `other`.
 
 
 ### Lessons Learned about Speed optimization in C
@@ -94,7 +94,7 @@ The ./sieve command is a bash script for building and running the sieve applicat
 ./sieve <arguments> gcc <arguments>               - Use GCC as the compiler (can appear anywhere in the argument list).
 ./sieve <arguments> clang <arguments>             - Use Clang as the compiler (can appear anywhere in the argument list).
 ./sieve <arguments> icx <arguments>               - Use Intel's ICX compiler (can appear anywhere in the argument list).
-./sieve sieve_base                                - Compile the base algorithm variant.
+./sieve sieve_base                                - Compile the segmented variant (rogiervandam_other).
 ./sieve sieve_classic                             - Compile the classic algorithm variant.
 ./sieve sieve_extend                              - Compile the extend algorithm variant (default).
 ```
@@ -212,7 +212,7 @@ s063-----------------------> Use striping for the entire sieve up to this factor
 Below is an example of the output on my machine, running with Docker.
 ```none
 rogiervandam_extend;83501;5.000029;1;algorithm=other,faithful=yes,bits=1;s063-l128-b0262144-v256-a1 total 83501
-rogiervandam_base;20651;5.000002;1;algorithm=base,faithful=yes,bits=1;s122-l236-b0262144-v256-a1 total 20651
+rogiervandam_other;20651;5.000002;1;algorithm=other,faithful=yes,bits=1;s122-l236-b0262144-v256-a1 total 20651
 rogiervandam_classic;8571;5.000516;1;algorithm=base,faithful=yes,bits=1;s064-l128-b0262144-v256-a1 total 8571
 rogiervandam_extend_epar;449870;5.000058;12;algorithm=other,faithful=yes,bits=1;s067-l134-b0131072-v256-a1 total 449870
 rogiervandam_extend_epar;311811;5.000044;6;algorithm=other,faithful=yes,bits=1;s079-l128-b0262144-v256-a2 total 311811
