@@ -1,4 +1,6 @@
-!> Faithful, single-threaded, 1-bit "base" prime sieve (Primes drag race rules).
+!> Faithful, single-threaded, 1-bit segmented prime sieve (Primes drag race rules,
+!> algorithm=other): the buffer is processed block by block, and in each block the
+!> search for factors restarts from 3.
 !>
 !> Representation: odd numbers only, bit i <-> number 2*i + 1 (bit 0 = 1, never
 !> struck, excluded from the count). Inverted logic: 0 = prime candidate,
@@ -12,24 +14,12 @@ module prime_sieve_mod
    private
 
    public :: prime_sieve
-   public :: NUM_VARIANTS, VAR_BITTWIDDLE, VAR_STRIDE8, VAR_STRIDE8_BLOCK16K, VAR_EXTREME, &
-             VAR_EXTREME_HYBRID, VAR_HYBRID_BLOCK, variant_name
 
-   integer, parameter :: VAR_BITTWIDDLE = 1
-   integer, parameter :: VAR_STRIDE8 = 2
-   integer, parameter :: VAR_STRIDE8_BLOCK16K = 3
-   integer, parameter :: VAR_EXTREME = 4
-   integer, parameter :: VAR_EXTREME_HYBRID = 5
-   integer, parameter :: VAR_HYBRID_BLOCK = 6
-   integer, parameter :: NUM_VARIANTS = 6
+   !> Block size in 64-bit words (32 KB = L1d; measured best of 8-48 KB).
+   integer(int64), parameter :: BLOCK_WORDS = 4096
 
-   !> extreme-hybrid-block32k: block size in 64-bit words (32 KB = L1d; measured best of 8-48 KB).
-   integer(int64), parameter :: HYBRID_BLOCK_WORDS = 4096
-
-   !> extreme-hybrid: dense word kernels for p <= DENSE_THRESHOLD, sparse above.
-   integer(int64), parameter :: DENSE_THRESHOLD = min(129_int64, DENSE_MAX_P)
-
-   integer(int64), parameter :: BLOCK16K_BYTES = 16384   !< half of the 32 KB L1d
+   !> Dense word kernels for p <= DENSE_THRESHOLD, sparse byte kernels above.
+   integer(int64), parameter :: DENSE_THRESHOLD = DENSE_MAX_P   !< 129
 
    !> All state of one sieve. A fresh instance is created for every pass.
    type :: prime_sieve
@@ -46,27 +36,6 @@ module prime_sieve_mod
 
 contains
 
-   pure function variant_name(v) result(name)
-      integer, intent(in) :: v
-      character(len=:), allocatable :: name
-      select case (v)
-      case (VAR_BITTWIDDLE)
-         name = 'bittwiddle'
-      case (VAR_STRIDE8)
-         name = 'stride8'
-      case (VAR_STRIDE8_BLOCK16K)
-         name = 'stride8-block16k'
-      case (VAR_EXTREME)
-         name = 'extreme'
-      case (VAR_EXTREME_HYBRID)
-         name = 'extreme-hybrid'
-      case (VAR_HYBRID_BLOCK)
-         name = 'extreme-hybrid-block32k'
-      case default
-         name = 'unknown'
-      end select
-   end function variant_name
-
    !> Allocate a zeroed buffer sized for sieve_size (allocated at run time).
    subroutine sieve_init(this, sieve_size)
       class(prime_sieve), intent(inout) :: this
@@ -79,194 +48,38 @@ contains
       this%words = 0
    end subroutine sieve_init
 
-   subroutine sieve_run(this, variant)
+   subroutine sieve_run(this)
       class(prime_sieve), intent(inout) :: this
-      integer, intent(in) :: variant
 
-      select case (variant)
-      case (VAR_BITTWIDDLE)
-         call run_bittwiddle(this%words, this%nbits)
-      case (VAR_STRIDE8, VAR_STRIDE8_BLOCK16K, VAR_EXTREME, VAR_EXTREME_HYBRID, VAR_HYBRID_BLOCK)
-         if (this%nwords > 0) call run_bytes_view(this%words, this%nbits, variant)
-      case default
-         error stop 'prime_sieve%run: unknown variant'
-      end select
+      if (this%nwords > 0) call run_blocks(this%words, this%nbits)
    end subroutine sieve_run
 
-   !> M1: plain loop, one ior per composite with a computed single-bit mask.
-   subroutine run_bittwiddle(words, nbits)
-      integer(int64), intent(inout), contiguous :: words(0:)
-      integer(int64), intent(in) :: nbits
-      integer(int64) :: i, j, p, s, w
-
-      i = 1                                  ! number 3
-      do
-         p = 2 * i + 1
-         s = shiftr(p * p, 1)                ! bit index of p*p
-         if (s >= nbits) exit                ! p*p >= sieve_size
-         if (.not. btest(words(shiftr(i, 6)), iand(i, 63_int64))) then
-            do j = s, nbits - 1, p
-               w = shiftr(j, 6)
-               words(w) = ior(words(w), ibset(0_int64, iand(j, 63_int64)))
-            end do
-         end if
-         i = i + 1
-      end do
-   end subroutine run_bittwiddle
-
-   !> Byte view of the same buffer (little-endian: bit i = bit mod(i,8) of byte i/8).
-   subroutine run_bytes_view(words, nbits, variant)
+   !> Block by block (L1 cache blocking); in each block the search for factors
+   !> restarts from 3: dense factors on the word view, then sparse ones on a byte
+   !> view of the same buffer (little-endian: bit i = bit mod(i,8) of byte i/8).
+   !> Each callee sees a single view of the buffer.
+   subroutine run_blocks(words, nbits)
       integer(int64), intent(inout), target, contiguous :: words(0:)
       integer(int64), intent(in) :: nbits
-      integer, intent(in) :: variant
       integer(int8), pointer, contiguous :: bytes(:)
       integer(int64) :: nbytes(1), i_next, wlo, whi, nwords
 
-      nbytes(1) = 8 * size(words, kind=int64)
-      call c_f_pointer(c_loc(words), bytes, nbytes)
-      select case (variant)
-      case (VAR_STRIDE8)
-         call run_stride8(bytes, nbits)
-      case (VAR_STRIDE8_BLOCK16K)
-         call run_stride8_block(bytes, nbits, BLOCK16K_BYTES)
-      case (VAR_EXTREME)
-         call run_sparse_phase(bytes, nbits, 1_int64)
-      case (VAR_EXTREME_HYBRID)
-         ! Same base loop split in two consecutive phases, each on a single view:
-         ! factors p <= DENSE_THRESHOLD on words, then the following ones on bytes.
-         call run_dense_phase(words, nbits, DENSE_THRESHOLD, i_next)
-         call run_sparse_phase(bytes, nbits, i_next)
-      case (VAR_HYBRID_BLOCK)
-         ! M6: the same two phases, block by block (L1 cache blocking). In each block
-         ! the base loop restarts from 3: dense factors on words, then sparse ones
-         ! on bytes. Each callee still sees a single view of the buffer.
-         nwords = size(words, kind=int64)
-         do wlo = 0, nwords - 1, HYBRID_BLOCK_WORDS
-            whi = min(wlo + HYBRID_BLOCK_WORDS, nwords)
-            call dense_phase_block(words, nbits, DENSE_THRESHOLD, wlo, whi, i_next)
-            call sparse_phase_block(bytes, nbits, i_next, 8 * wlo, 8 * whi)
-         end do
-      end select
-   end subroutine run_bytes_view
-
-   !> M2: for each factor p, 8 loops (one per bit position of the first 8 strikes).
-   !> 8 strikes advance exactly p bytes, so each loop uses a fixed single-bit mask
-   !> and a stride of p bytes; every composite is still struck individually.
-   subroutine run_stride8(bytes, nbits)
-      integer(int8), intent(inout), contiguous :: bytes(0:)
-      integer(int64), intent(in) :: nbits
-      integer(int64) :: i, p, s, j0, b, k, byte_idx, last_byte
-      integer(int8) :: mask
-
-      i = 1                                  ! number 3
-      do
-         p = 2 * i + 1
-         s = shiftr(p * p, 1)
-         if (s >= nbits) exit
-         if (.not. btest(bytes(shiftr(i, 3)), iand(i, 7_int64))) then
-            do k = 0, 7
-               j0 = s + k * p                ! bit index of the k-th strike
-               if (j0 >= nbits) exit
-               b = iand(j0, 7_int64)
-               mask = ibset(0_int8, b)
-               last_byte = shiftr(nbits - 1 - b, 3)   ! last byte where bit b is < nbits
-               do byte_idx = shiftr(j0, 3), last_byte, p
-                  bytes(byte_idx) = ior(bytes(byte_idx), mask)
-               end do
-            end do
-         end if
-         i = i + 1
-      end do
-   end subroutine run_stride8
-
-   !> M3: stride8 restricted to one block of block_bytes bytes at a time (cache
-   !> blocking). In every block the base loop is unchanged: search the next prime
-   !> sequentially from 3, then strike its multiples lying in the block.
-   !> A factor's own bit always lies before p*p, hence in the current or an
-   !> earlier block, and it was finalized by smaller factors before being read.
-   subroutine run_stride8_block(bytes, nbits, block_bytes)
-      integer(int8), intent(inout), contiguous :: bytes(0:)
-      integer(int64), intent(in) :: nbits, block_bytes
-      integer(int64) :: lo, hi, lo_bit, end_bit, nbytes_used
-      integer(int64) :: i, p, s, j, jk, b, k, byte_idx, last_byte
-      integer(int8) :: mask
-
-      nbytes_used = shiftr(nbits + 7, 3)
-      do lo = 0, nbytes_used - 1, block_bytes
-         hi = min(lo + block_bytes, nbytes_used)      ! block = bytes [lo, hi)
-         lo_bit = 8 * lo
-         end_bit = min(8 * hi, nbits)                 ! strike bits [lo_bit, end_bit)
-         i = 1                                        ! number 3
-         do
-            p = 2 * i + 1
-            s = shiftr(p * p, 1)
-            if (s >= end_bit) exit
-            if (.not. btest(bytes(shiftr(i, 3)), iand(i, 7_int64))) then
-               if (s >= lo_bit) then                  ! first multiple >= p*p in the block
-                  j = s
-               else
-                  j = s + ((lo_bit - s + p - 1) / p) * p
-               end if
-               do k = 0, 7
-                  jk = j + k * p
-                  if (jk >= end_bit) exit
-                  b = iand(jk, 7_int64)
-                  mask = ibset(0_int8, b)
-                  last_byte = min(hi - 1, shiftr(nbits - 1 - b, 3))
-                  do byte_idx = shiftr(jk, 3), last_byte, p
-                     bytes(byte_idx) = ior(bytes(byte_idx), mask)
-                  end do
-               end do
-            end if
-            i = i + 1
-         end do
-      end do
-   end subroutine run_stride8_block
-
-   !> M5 dense phase: base loop for factors p <= threshold, on the word view.
-   !> For each prime p (s = p*p/2, w0 = s/64):
-   !>   1. first chunk (words w0 .. w0+p-1) struck one strike at a time from s:
-   !>      the same residue class also holds p*(p-2), ..., p itself before s;
-   !>   2. full chunks k >= 1 of p words with the generated kernel;
-   !>   3. tail struck one at a time.
-   !> Returns in i_next the bit index of the next factor candidate to examine.
-   subroutine run_dense_phase(words, nbits, threshold, i_next)
-      integer(int64), intent(inout), contiguous :: words(0:)
-      integer(int64), intent(in) :: nbits, threshold
-      integer(int64), intent(out) :: i_next
-      integer(int64) :: i, p, s, w0, j, end0, nchunks, nwords
-
       nwords = size(words, kind=int64)
-      i = 1                                  ! number 3
-      do
-         p = 2 * i + 1
-         s = shiftr(p * p, 1)
-         if (s >= nbits .or. p > threshold) exit
-         if (.not. btest(words(shiftr(i, 6)), iand(i, 63_int64))) then
-            w0 = shiftr(s, 6)
-            end0 = min(shiftl(w0 + p, 6), nbits)
-            do j = s, end0 - 1, p
-               words(shiftr(j, 6)) = ior(words(shiftr(j, 6)), ibset(0_int64, iand(j, 63_int64)))
-            end do
-            if (end0 < nbits) then
-               nchunks = (nwords - w0 - p) / p           ! full chunks inside the buffer
-               if (nchunks > 0) call dense_chunks(words, p, w0 + p, nchunks)
-               ! tail: first bit of the class in chunk nchunks + 1, then one at a time
-               do j = shiftl(w0 + (nchunks + 1) * p, 6) + mod(iand(s, 63_int64), p), nbits - 1, p
-                  words(shiftr(j, 6)) = ior(words(shiftr(j, 6)), ibset(0_int64, iand(j, 63_int64)))
-               end do
-            end if
-         end if
-         i = i + 1
+      nbytes(1) = 8 * nwords
+      call c_f_pointer(c_loc(words), bytes, nbytes)
+      do wlo = 0, nwords - 1, BLOCK_WORDS
+         whi = min(wlo + BLOCK_WORDS, nwords)
+         call dense_phase_block(words, nbits, DENSE_THRESHOLD, wlo, whi, i_next)
+         call sparse_phase_block(bytes, nbits, i_next, 8 * wlo, 8 * whi)
       end do
-      i_next = i
-   end subroutine run_dense_phase
+   end subroutine run_blocks
 
-   !> M6 dense phase restricted to the block of words [wlo, whi).
+   !> Dense phase restricted to the block of words [wlo, whi).
    !> Chunks of factor p are assigned to the block holding their first word (a chunk
    !> may overrun the block end by less than p words: those strikes are correct and
-   !> no later block repeats them). Chunk 0 is struck one at a time from s, as in
-   !> run_dense_phase; the tail is struck by the last block.
+   !> no later block repeats them). Chunk 0 is struck one at a time from s (the
+   !> same residue class also holds p*(p-2), ..., p itself before s); the tail
+   !> after the last full chunk is struck one at a time by the last block.
    subroutine dense_phase_block(words, nbits, threshold, wlo, whi, i_next)
       integer(int64), intent(inout), contiguous :: words(0:)
       integer(int64), intent(in) :: nbits, threshold, wlo, whi
@@ -309,7 +122,7 @@ contains
       i_next = i
    end subroutine dense_phase_block
 
-   !> M6 sparse phase restricted to the block of bytes [lo, hi): base loop from factor
+   !> Sparse phase restricted to the block of bytes [lo, hi): base loop from factor
    !> candidate bit i_start, each factor's strikes in the block with the generated
    !> kernels (any start residue r, so all 32 kernels are used).
    subroutine sparse_phase_block(bytes, nbits, i_start, lo, hi)
@@ -335,26 +148,6 @@ contains
          i = i + 1
       end do
    end subroutine sparse_phase_block
-
-   !> M4 (and M5 sparse phase): the 8 stride loops fused, 8 strikes per iteration
-   !> with literal offsets and masks (generated kernels, one per
-   !> (mod(p,8), mod(p*p/2,8)) pair). Base loop from factor candidate bit i_start.
-   subroutine run_sparse_phase(bytes, nbits, i_start)
-      integer(int8), intent(inout), contiguous :: bytes(0:)
-      integer(int64), intent(in) :: nbits, i_start
-      integer(int64) :: i, p, s
-
-      i = i_start
-      do
-         p = 2 * i + 1
-         s = shiftr(p * p, 1)
-         if (s >= nbits) exit
-         if (.not. btest(bytes(shiftr(i, 3)), iand(i, 7_int64))) then
-            call strike_sparse(bytes, s, nbits, p)
-         end if
-         i = i + 1
-      end do
-   end subroutine run_sparse_phase
 
    !> Number of primes < sieve_size (popcount, bits >= nbits masked out).
    function sieve_count_primes(this) result(count)

@@ -1,6 +1,5 @@
-!> Primes drag race, Fortran single-threaded: validation then a 5 s run per variant.
-!> stdout: one line per variant; everything else on stderr.
-!> Usage: primes [variant ...]   (default: all variants)
+!> Primes drag race, Fortran single-threaded segmented sieve: validation, then a 5 s run.
+!> stdout: one result line; everything else on stderr.
 program primes
    use, intrinsic :: iso_fortran_env, only: int64, real64, error_unit, output_unit
    use prime_sieve_mod
@@ -9,54 +8,18 @@ program primes
    integer(int64), parameter :: SIEVE_SIZE = 1000000
    integer(int64), parameter :: EXPECTED_COUNT = 78498
    integer(int64), parameter :: BENCH_SECONDS = 5
-   character(len=*), parameter :: LABEL_PREFIX = 'Fanch84103-'   !< GitHub user name
+   character(len=*), parameter :: LABEL = 'Fanch84103-extreme-hybrid-block32k'
 
-   logical :: selected(NUM_VARIANTS)
-   integer :: v
-
-   call parse_args(selected)
-
-   do v = 1, NUM_VARIANTS
-      if (.not. selected(v)) cycle
-      if (.not. validate_variant(v)) then
-         write (error_unit, '(3a)') 'FAILED validation: ', variant_name(v), ' -- not benchmarked'
-         error stop 1
-      end if
-   end do
-
-   do v = 1, NUM_VARIANTS
-      if (selected(v)) call benchmark(v)
-   end do
+   if (.not. validate()) then
+      write (error_unit, '(a)') 'FAILED validation -- not benchmarked'
+      error stop 1
+   end if
+   call benchmark()
 
 contains
 
-   subroutine parse_args(selected)
-      logical, intent(out) :: selected(:)
-      integer :: k, nargs, len_arg, w
-      character(len=64) :: arg
-      logical :: found
-
-      nargs = command_argument_count()
-      selected = (nargs == 0)
-      do k = 1, nargs
-         call get_command_argument(k, arg, len_arg)
-         found = .false.
-         do w = 1, NUM_VARIANTS
-            if (trim(arg) == variant_name(w)) then
-               selected(w) = .true.
-               found = .true.
-            end if
-         end do
-         if (.not. found) then
-            write (error_unit, '(2a)') 'unknown variant: ', trim(arg)
-            error stop 2
-         end if
-      end do
-   end subroutine parse_args
-
    !> 5 s loop: a new sieve instance every pass, clock read every pass.
-   subroutine benchmark(v)
-      integer, intent(in) :: v
+   subroutine benchmark()
       integer(int64) :: t0, t, rate, t_end, passes, count
       real(real64) :: duration
 
@@ -67,7 +30,7 @@ contains
          block
             type(prime_sieve) :: sieve
             call sieve%init(SIEVE_SIZE)
-            call sieve%run(v)
+            call sieve%run()
             passes = passes + 1
             call system_clock(t)
             if (t >= t_end) then
@@ -78,20 +41,18 @@ contains
       end do
       duration = real(t - t0, real64) / real(rate, real64)
 
-      write (error_unit, '(a,a,a,i0,a,i0)') 'variant ', variant_name(v), ': passes=', passes, &
-         ' last count=', count
+      write (error_unit, '(a,i0,a,i0)') 'passes=', passes, ' last count=', count
       if (count /= EXPECTED_COUNT) then
-         write (error_unit, '(3a)') 'FAILED final count check: ', variant_name(v), ' -- result discarded'
+         write (error_unit, '(a)') 'FAILED final count check -- result discarded'
          error stop 3
       end if
-      write (output_unit, '(a,a,a,i0,a,f0.8,a)') LABEL_PREFIX, variant_name(v), ';', passes, ';', &
-         duration, ';1;algorithm=base,faithful=yes,bits=1'
+      write (output_unit, '(a,a,i0,a,f0.8,a)') LABEL, ';', passes, ';', &
+         duration, ';1;algorithm=other,faithful=yes,bits=1'
       flush (output_unit)
    end subroutine benchmark
 
    !> Known counts, then bit-for-bit comparison with a naive logical sieve.
-   logical function validate_variant(v) result(ok)
-      integer, intent(in) :: v
+   logical function validate() result(ok)
       integer(int64), parameter :: known_sizes(7) = [10_int64, 100_int64, 1000_int64, &
                                                      10000_int64, 100000_int64, 1000000_int64, 10000000_int64]
       integer(int64), parameter :: known_counts(7) = [4_int64, 25_int64, 168_int64, &
@@ -108,43 +69,41 @@ contains
 
       ok = .true.
       do k = 1, size(known_sizes)
-         c = sieve_count(v, known_sizes(k))
+         c = sieve_count(known_sizes(k))
          if (c /= known_counts(k)) then
-            write (error_unit, '(a,a,a,i0,a,i0,a,i0)') '  [', variant_name(v), '] count(', &
+            write (error_unit, '(a,i0,a,i0,a,i0)') '  count(', &
                known_sizes(k), ') = ', c, ' expected ', known_counts(k)
             ok = .false.
          end if
       end do
       do k = 1, size(fixed_sizes)
-         if (.not. compare_naive(v, fixed_sizes(k))) ok = .false.
+         if (.not. compare_naive(fixed_sizes(k))) ok = .false.
       end do
       call random_init(repeatable=.false., image_distinct=.true.)
       do k = 1, NRANDOM
          call random_number(r)
          n = 1000_int64 + int(r * (2000000.0_real64 - 1000.0_real64), int64)
-         if (.not. compare_naive(v, n)) ok = .false.
+         if (.not. compare_naive(n)) ok = .false.
       end do
-      write (error_unit, '(3a)') 'validation ', variant_name(v), merge(': OK    ', ': FAILED', ok)
-   end function validate_variant
+      write (error_unit, '(2a)') 'validation', merge(': OK    ', ': FAILED', ok)
+   end function validate
 
-   integer(int64) function sieve_count(v, n) result(c)
-      integer, intent(in) :: v
+   integer(int64) function sieve_count(n) result(c)
       integer(int64), intent(in) :: n
       type(prime_sieve) :: sieve
       call sieve%init(n)
-      call sieve%run(v)
+      call sieve%run()
       c = sieve%count_primes()
    end function sieve_count
 
-   logical function compare_naive(v, n) result(ok)
-      integer, intent(in) :: v
+   logical function compare_naive(n) result(ok)
       integer(int64), intent(in) :: n
       type(prime_sieve) :: sieve
       logical, allocatable :: naive(:)
       integer(int64) :: i, j, naive_count
 
       call sieve%init(n)
-      call sieve%run(v)
+      call sieve%run()
 
       allocate (naive(0:max(n - 1, 0_int64)))
       naive = .true.
@@ -164,14 +123,14 @@ contains
       do i = 0, n - 1
          if (naive(i)) naive_count = naive_count + 1
          if (sieve%is_prime(i) .neqv. naive(i)) then
-            write (error_unit, '(a,a,a,i0,a,i0,a,l1)') '  [', variant_name(v), '] n=', n, &
+            write (error_unit, '(a,i0,a,i0,a,l1)') '  n=', n, &
                ': mismatch at ', i, ', sieve says prime=', sieve%is_prime(i)
             ok = .false.
             return
          end if
       end do
       if (sieve%count_primes() /= naive_count) then
-         write (error_unit, '(a,a,a,i0,a,i0,a,i0)') '  [', variant_name(v), '] n=', n, &
+         write (error_unit, '(a,i0,a,i0,a,i0)') '  n=', n, &
             ': count ', sieve%count_primes(), ' naive ', naive_count
          ok = .false.
       end if
