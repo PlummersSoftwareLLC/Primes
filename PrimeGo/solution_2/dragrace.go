@@ -23,6 +23,7 @@ type RaceConfigEntry struct {
 	Bits        int      `json:"bits"`
 	StorageMods []string `json:"storage_mods"`
 	BlockSize   uint64   `json:"block_size"`
+	GCPercent   int      `json:"gc_percent"`
 }
 
 // Tags represents an implementation's tags used in the drag-race mode

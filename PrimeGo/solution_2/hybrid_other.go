@@ -3,8 +3,8 @@
 package main
 
 // No vectors in this build: every factor uses the generated loops.
-var vectorSupported = false
+var hybridVectors = false
 
-func markVector(bytes []byte, words []uint64, factor, idx, limit int, masks []uint64) int {
+func hybridMarkVector(bytes []byte, words []uint64, factor, idx, limit int, masks []uint64) int {
 	panic("no vector path in this build")
 }
