@@ -1,0 +1,3 @@
+build/
+primes
+src/kernels_generated.f90
