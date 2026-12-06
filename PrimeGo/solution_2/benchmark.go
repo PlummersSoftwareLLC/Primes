@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"regexp"
+	"runtime/debug"
 	"sort"
 	"time"
 )
@@ -24,6 +25,8 @@ type Benchmark struct {
 	Tags       Tags
 	NewSieve   SieveFunc
 	NewStorage StorageFunc
+	// GC target for the run, 0 = leave it as it is
+	GCPercent int
 }
 
 // BenchmarkResult represents all necessary info to output and validate
@@ -50,7 +53,8 @@ func NewBenchmark(ce RaceConfigEntry) (*Benchmark, error) {
 		ce.BlockSize = DefaultBlockSize
 	}
 
-	if newStorage, ok = storageTypes[ce.StorageName]; !ok {
+	// A sieve that brings its own buffer has no storage in its config entry.
+	if newStorage, ok = storageTypes[ce.StorageName]; !ok && ce.StorageName != "" {
 		return nil, fmt.Errorf("storage type %v not found", ce.StorageName)
 	}
 
@@ -71,6 +75,7 @@ func NewBenchmark(ce RaceConfigEntry) (*Benchmark, error) {
 		MakeTags(ce),
 		newSieveFactory(props),
 		newStorage,
+		ce.GCPercent,
 	}, nil
 }
 
@@ -93,6 +98,9 @@ func MakeBenchmarks(conf []RaceConfigEntry) ([]*Benchmark, error) {
 // calculating primes up to a limit for a given duration.
 func (b Benchmark) Run(limit uint64, duration time.Duration) BenchmarkResult {
 	var sieve Sieve
+	if b.GCPercent != 0 {
+		defer debug.SetGCPercent(debug.SetGCPercent(b.GCPercent))
+	}
 	stop := make(chan struct{})
 	passes := 0
 	start := time.Now()
@@ -151,22 +159,22 @@ func AllBenchmarks(filter *regexp.Regexp, props FactoryProps) []*Benchmark {
 
 		label = typename
 		if filter.MatchString(label) {
-			benchmarks = append(benchmarks, &Benchmark{label, tags, NewBaseSieve, newStorage})
+			benchmarks = append(benchmarks, &Benchmark{label, tags, NewBaseSieve, newStorage, 0})
 		}
 
 		label = typename + "-Blk"
 		if filter.MatchString(label) {
-			benchmarks = append(benchmarks, &Benchmark{label, tags, NewBaseSieve, NewBlockStorageFactory(newStorage, props)})
+			benchmarks = append(benchmarks, &Benchmark{label, tags, NewBaseSieve, NewBlockStorageFactory(newStorage, props), 0})
 		}
 
 		label = typename + "-Rlk"
 		if filter.MatchString(label) {
-			benchmarks = append(benchmarks, &Benchmark{label, tags, NewBaseSieve, NewReverseBlockStorageFactory(newStorage, props)})
+			benchmarks = append(benchmarks, &Benchmark{label, tags, NewBaseSieve, NewReverseBlockStorageFactory(newStorage, props), 0})
 		}
 
 		label = typename + "-Seg"
 		if filter.MatchString(label) {
-			benchmarks = append(benchmarks, &Benchmark{label, tags, NewSegmentedSieveFactory(props), newStorage})
+			benchmarks = append(benchmarks, &Benchmark{label, tags, NewSegmentedSieveFactory(props), newStorage, 0})
 		}
 	}
 
