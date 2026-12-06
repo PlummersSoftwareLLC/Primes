@@ -10,8 +10,10 @@
 #include <time.h>
 #include <stdint.h>
 
-static char algorithm_name[] = "rogiervandam_base";
-static char algorithm_type[] = "base";
+static char algorithm_name[] = "rogiervandam_other";
+// Each block applies every prime found so far before the next block is processed,
+// which makes this a segmented sieve and not the base algorithm (see #482).
+static char algorithm_type[] = "other";
 #define ALGORITHM_BASE 1
 
 // include helper functions

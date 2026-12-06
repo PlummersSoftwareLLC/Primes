@@ -1,19 +1,17 @@
 FROM alpine:3.24 AS build
 
-ARG GFORTH_VERSION=0.7.9_20190627
-ARG GFORTH_SHA256=49fb6431fffc2309d526e243b1699996e663e4824ea6fbc3f267f7b8da02d0de
+ARG GFORTH_VERSION=1.0.2
+ARG GFORTH_SHA256=4e7573845cdf3af71df6103040ec9e54eddf71adbb744a51e75bc0d644ddbd7e
 
 RUN apk add --no-cache build-base m4 libtool libffi-dev
 
 WORKDIR /tmp
-ADD https://www.complang.tuwien.ac.at/forth/gforth/Snapshots/${GFORTH_VERSION}/gforth-${GFORTH_VERSION}.tar.xz gforth.tar.xz
+ADD https://www.complang.tuwien.ac.at/forth/gforth/gforth-${GFORTH_VERSION}.tar.xz gforth.tar.xz
 RUN echo "${GFORTH_SHA256}  gforth.tar.xz" | sha256sum -c - \
     && tar xJf gforth.tar.xz
 
-# This snapshot predates C23 (GCC 15 default) and GCC 14 turning implicit declarations into errors.
-# Without -fpermissive, configure checks fail and dynamic native code generation gets disabled.
 WORKDIR /tmp/gforth-${GFORTH_VERSION}
-RUN ./configure --prefix=/usr/local CC="gcc -std=gnu17 -fpermissive" \
+RUN ./configure --prefix=/usr/local \
     && make \
     && make install
 

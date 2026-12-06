@@ -39,3 +39,8 @@ gforth 0.7.9_20190627 in the Docker container
     tjol-8bit;418 ;5.0083 ;1;algorithm=base,faithful=no,bits=8
 
 This is on a Ryzen 5 2600 running OpenSUSE Tumbleweed.
+
+gforth 1.0.2 in the Docker container, on a different machine:
+
+    tjol-1bit;2463 ;5.001449 ;1;algorithm=base,faithful=no,bits=1
+    tjol-8bit;3530 ;5.000856 ;1;algorithm=base,faithful=no,bits=8
