@@ -13,4 +13,9 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
+  <ItemGroup>
+    <!-- The generator is a separate file-based app, run before the build. -->
+    <Compile Remove="tools/**" />
+  </ItemGroup>
+
 </Project>

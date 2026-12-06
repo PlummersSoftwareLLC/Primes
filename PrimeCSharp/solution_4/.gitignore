@@ -2,3 +2,4 @@
 .vscode/*
 bin/*
 obj/* 
+Markers.Generated.cs

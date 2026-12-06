@@ -1,6 +1,5 @@
 bin/
 obj/
-.idea/
 .vs/
-*.user
+.idea/
 Markers.Generated.cs

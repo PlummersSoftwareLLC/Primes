@@ -10,6 +10,7 @@ namespace PrimeSieveCS
     {
         string Name { get; }
         uint SieveSize { get; }
+        string Algorithm => "base";
         IEnumerable<uint> EnumeratePrimes();
     }
 
@@ -53,6 +54,8 @@ namespace PrimeSieveCS
             RunSieve(default(SieveStride8Blocks16kRunner), sieveSize);
             RunSieve(default(SieveStride8Blocks32kRunner), sieveSize);
             RunSieve(default(SieveStride8Blocks64kRunner), sieveSize);
+            RunSieve(default(SieveHybridRunner), sieveSize);
+            RunSieve(default(SieveHybridSegmentedRunner), sieveSize);
         }
 
         static void RunSieve<TRunner>(TRunner runner, uint sieveSize) where TRunner : ISieveRunner
@@ -94,7 +97,7 @@ namespace PrimeSieveCS
 
             // Following 2 lines added by rbergen to conform to drag race output format
             Console.WriteLine();
-            Console.WriteLine($"{sieve.Name};{passes};{duration:G6};1;algorithm=base,faithful=yes,bits=1");
+            Console.WriteLine($"{sieve.Name};{passes};{duration:G6};1;algorithm={sieve.Algorithm},faithful=yes,bits=1");
         }
     }
 }

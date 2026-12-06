@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -6,11 +7,25 @@ using System.Runtime.Intrinsics;
 
 namespace PrimeSieveCS;
 
+readonly struct SieveHybridRunner : ISieveRunner
+{
+    public ISieve RunSieve(uint sieveSize) => new SieveHybrid((int)sieveSize).RunSieve();
+}
+
+readonly struct SieveHybridSegmentedRunner : ISieveRunner
+{
+    public ISieve RunSieve(uint sieveSize) => new SieveHybrid((int)sieveSize).RunSieveSegmented(32 * 1024);
+}
+
 // Sieve of Eratosthenes over the odd numbers. Bit i is the number 2i+1 and a set bit
 // means composite, so a new buffer starts with everything prime.
-public sealed class PrimeSieve
+//
+// RunSieve is the base algorithm: every factor marks the whole buffer before the next
+// one is searched. RunSieveSegmented does the same marking one L1-sized segment at a
+// time, which makes it a segmented sieve and "other".
+public sealed class SieveHybrid : ISieve
 {
-    static PrimeSieve()
+    static SieveHybrid()
     {
         // The same buffer is read as bytes, 64-bit words and vectors.
         if (!BitConverter.IsLittleEndian)
@@ -20,31 +35,17 @@ public sealed class PrimeSieve
     // Factors up to this are marked with 256-bit vectors. 79 measured the same.
     public const int DefaultVectorDenseMax = 95;
 
-    // MaskRoom[m] is the room for the masks of the primes from 3 to m, four words per
-    // unit of factor.
-    private static readonly int[] MaskRoom = BuildMaskRoom();
-
-    static int[] BuildMaskRoom()
-    {
-        var room = new int[256];
-        for (int p = 3, sum = 0; p < room.Length; p++)
-        {
-            bool prime = p % 2 == 1;
-            for (int d = 3; d * d <= p && prime; d += 2)
-                prime = p % d != 0;
-            if (prime)
-                sum += 4 * p;
-            room[p] = sum;
-        }
-        return room;
-    }
+    // Room for the vector masks of the segmented run, in words. A factor gets a mask
+    // only while there is room left, so nothing here depends on which factors turn up.
+    const int MaskWords = 4096;
 
     private readonly int _sieveSize;
     private readonly int _halfLimit; // how many odd numbers: 1, 3, 5, ... up to sieveSize
     private readonly int _vectorMax; // 0 = no vectors
     private readonly byte[] _bits;
+    private bool _segmented;
 
-    public PrimeSieve(int size, int vectorDenseMax = DefaultVectorDenseMax)
+    public SieveHybrid(int size, int vectorDenseMax = DefaultVectorDenseMax)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(size);
         ArgumentOutOfRangeException.ThrowIfNegative(vectorDenseMax);
@@ -55,9 +56,13 @@ public sealed class PrimeSieve
         _bits = new byte[(int)(((long)_halfLimit + 255) >> 8 << 5)];
     }
 
-    public int SieveSize => _sieveSize;
+    public uint SieveSize => (uint)_sieveSize;
 
-    public PrimeSieve RunSieve()
+    public string Name => _segmented ? "pbednarcik-hybrid-segmented" : "pbednarcik-hybrid";
+
+    public string Algorithm => _segmented ? "other" : "base";
+
+    public SieveHybrid RunSieve()
     {
         Span<byte> bytes = _bits;
         var words = MemoryMarshal.Cast<byte, ulong>(bytes);
@@ -76,17 +81,21 @@ public sealed class PrimeSieve
             if (start >= limit)
                 break;
 
-            Mark(bytes, words, factor, start, limit, _vectorMax);
+            if (factor <= _vectorMax)
+                MarkDenseVector(bytes, words, factor, start, limit);
+            else
+                MarkScalar(bytes, words, factor, start, limit);
         }
         return this;
     }
 
-    // The same sieve, one segment at a time so the marking stays in L1. In each segment
-    // the factors found so far carry on from where they stopped, then the search goes on.
+    // The same marking, one segment at a time so it stays in L1. In each segment the
+    // factors found so far carry on from where they stopped, then the search goes on.
     // A candidate is only tested after every smaller factor has marked its segment.
-    public PrimeSieve RunSieveSegmented(int segmentBytes)
+    public SieveHybrid RunSieveSegmented(int segmentBytes)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(segmentBytes, 1);
+        _segmented = true;
         Span<byte> bytes = _bits;
         var words = MemoryMarshal.Cast<byte, ulong>(bytes);
         int limit = _halfLimit;
@@ -103,27 +112,21 @@ public sealed class PrimeSieve
         int segmentBits = (int)Math.Min((long)segmentBytes * 8, int.MaxValue);
 
         // The vector masks are built once per pass, when the factor is found, and kept
-        // here for the later segments.
-        int half = (_vectorMax + 1) / 2;
-        int maskRoom = _vectorMax < MaskRoom.Length ? MaskRoom[_vectorMax] : 4 * (half * half - 1);
-        Span<ulong> maskBuffer = maskRoom <= 4096 ? stackalloc ulong[maskRoom + 7] : new ulong[maskRoom + 7];
-        // Start on a cache line, so no vector of a mask is split over two.
-        nint address = Unsafe.ByteOffset(ref Unsafe.NullRef<ulong>(), ref MemoryMarshal.GetReference(maskBuffer));
-        Span<ulong> maskStore = maskBuffer.Slice((int)(-address >> 3) & 7);
+        // here for the later segments. The factors with a mask come first.
+        Span<ulong> maskBuffer = _vectorMax > 0 ? stackalloc ulong[MaskWords + 7] : Span<ulong>.Empty;
+        Span<ulong> maskStore = AlignToCacheLine(maskBuffer);
         Span<int> maskAt = maxFactors <= 1024 ? stackalloc int[maxFactors] : new int[maxFactors];
         int maskUsed = 0;
+        int vectorCount = 0;
 
         for (long segmentStart = 0; segmentStart < limit; segmentStart += segmentBits)
         {
             int end = (int)Math.Min(segmentStart + segmentBits, limit);
 
-            for (int f = 0; f < found; f++)
-            {
-                int known = factors[f];
-                next[f] = known <= _vectorMax
-                    ? MarkDenseVector(bytes, words, known, next[f], end, maskStore.Slice(maskAt[f], 4 * known))
-                    : MarkScalar(bytes, words, known, next[f], end);
-            }
+            for (int f = 0; f < vectorCount; f++)
+                next[f] = MarkDenseVector(bytes, words, factors[f], next[f], end, maskStore.Slice(maskAt[f], 4 * factors[f]));
+            for (int f = vectorCount; f < found; f++)
+                next[f] = MarkScalar(bytes, words, factors[f], next[f], end);
 
             while (searching)
             {
@@ -140,11 +143,11 @@ public sealed class PrimeSieve
                     break;
                 }
                 factors[found] = factor;
-                if (factor <= _vectorMax)
+                if (factor <= _vectorMax && maskUsed + 4 * factor <= maskStore.Length)
                 {
                     Span<ulong> masks = maskStore.Slice(maskUsed, 4 * factor);
                     BuildMasks(masks, factor);
-                    maskAt[found] = maskUsed;
+                    maskAt[vectorCount++] = maskUsed;
                     maskUsed += 4 * factor;
                     next[found] = MarkDenseVector(bytes, words, factor, start, end, masks);
                 }
@@ -159,11 +162,14 @@ public sealed class PrimeSieve
         return this;
     }
 
-    static int Mark(Span<byte> bytes, Span<ulong> words, int factor, int idx, int limit, int vectorMax)
+    // The stack buffer can start at any multiple of 8 bytes. Skipping to a cache line
+    // keeps every vector of a mask in one line.
+    static Span<ulong> AlignToCacheLine(Span<ulong> buffer)
     {
-        if (factor <= vectorMax)
-            return MarkDenseVector(bytes, words, factor, idx, limit);
-        return MarkScalar(bytes, words, factor, idx, limit);
+        if (buffer.Length < 8)
+            return buffer;
+        nint address = Unsafe.ByteOffset(ref Unsafe.NullRef<ulong>(), ref MemoryMarshal.GetReference(buffer));
+        return buffer.Slice((int)(-address >> 3) & 7);
     }
 
     static int MarkScalar(Span<byte> bytes, Span<ulong> words, int factor, int idx, int limit)
@@ -187,7 +193,7 @@ public sealed class PrimeSieve
 
     internal static int MarkDenseVector(Span<byte> bytes, Span<ulong> words, int factor, int idx, int limit)
     {
-        Span<ulong> maskWords = stackalloc ulong[4 * factor];
+        Span<ulong> maskWords = AlignToCacheLine(stackalloc ulong[4 * factor + 7]).Slice(0, 4 * factor);
         BuildMasks(maskWords, factor);
         return MarkDenseVector(bytes, words, factor, idx, limit, maskWords);
     }
@@ -310,22 +316,31 @@ public sealed class PrimeSieve
         return (_bits[i >> 3] & (1 << (i & 7))) == 0;
     }
 
+    public IEnumerable<uint> EnumeratePrimes()
+    {
+        if (_sieveSize >= 2)
+            yield return 2;
+        for (int i = 1; i < _halfLimit; i++)
+            if ((_bits[i >> 3] & (1 << (i & 7))) == 0)
+                yield return (uint)(2 * i + 1);
+    }
+
     public int CountPrimes()
     {
         if (_sieveSize < 2)
             return 0;
-        
+
         ReadOnlySpan<ulong> words = MemoryMarshal.Cast<byte, ulong>(_bits);
         int composites = 0;
         int full = _halfLimit >> 6;
-        
+
         for (int w = 0; w < full; w++)
             composites += BitOperations.PopCount(words[w]);
-        
+
         int rest = _halfLimit & 63;
         if (rest != 0)
             composites += BitOperations.PopCount(words[full] & ((1UL << rest) - 1));
-        
+
         // 1 is counted but is not prime, 2 is prime but not counted. They cancel out.
         return _halfLimit - composites;
     }
