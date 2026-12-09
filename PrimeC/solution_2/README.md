@@ -73,14 +73,13 @@ with two additional optimizations over the standard 8-of-30 approach:
 2. **Wide-tile vectorization**: for primes with stride ≤ 127, multiples are
    marked by building a stride-byte tile, expanding it 16× into a wide tile
    via O(log 16) doubling memcpy calls, then ORing across the sieve with
-   Clang auto-vectorized inner loops (NEON on arm64, AVX2 on x86-64).
+   GCC auto-vectorized inner loops (AVX2 on x86-64).
    Larger primes (stride > 127) use 8-deep strided scatter, which is faster
    at those strides where the wide-tile scan cost exceeds scatter's L2 cost.
    The stride is a runtime value — no hardcoded prime enumeration.
 
 Compiled with GCC (uses `#pragma GCC ivdep` for auto-vectorization; Clang uses `#pragma clang loop vectorize(enable)` via the same `VECTORIZE_HINT` macro). Command-line
-interface, `custom_atoll`, oneshot mode, and `benchmark.sh` pattern adapted
-from PrimeCPP/solution_5.
+interface, `custom_atoll`, and oneshot mode adapted from PrimeCPP/solution_5.
 
 ## Run instructions
 You can use the Dockerfile - but the code (especially the parallel implementations) runs (much) slower in docker.
@@ -184,7 +183,7 @@ danielspaangberg_8of30_epar (**+496%**) and 126,629 for danielspaangberg_5760of3
 
 ---
 
-#### Linux — Intel Xeon X5650 @ 2.67 GHz, Westmere, SSE4.2 only, 24 logical / 6 physical cores (Docker on bare metal)
+#### Linux — Intel Xeon X5650 @ 2.67 GHz, Westmere, SSE4.2 only, 24 logical / 12 physical cores (Docker on bare metal)
 
 Multi-threaded runs use 24 threads.
 
