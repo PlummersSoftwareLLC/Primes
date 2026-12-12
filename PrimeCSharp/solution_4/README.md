@@ -8,6 +8,9 @@
 
 This solution aims to be one of the fastest C# solutions while maintaining faithfulness, the base algorithm and not recycling buffers.
 
+Note: that holds for every entry except `pbednarcik-hybrid-segmented`, which is a segmented sieve and labelled
+`other`. See [The pbednarcik-hybrid entries](#the-pbednarcik-hybrid-entries).
+
 - [x] Unsafe
 - [x] Compiler intrinsics
 - [x] Fast
@@ -45,18 +48,23 @@ How the marking works:
     loop.
   - **up to 129:** the same with 64-bit words. Each word is read once, gets its bits, and is written once.
   - **above that:** the "extreme" loop, eight single-bit ORs per round with fixed masks and offsets.
-- The word and "extreme" loops are 96 generated methods. `tools/GenMarkers.cs` writes them during the build, so the
-  generated file is not checked in.
+- The word and "extreme" loops are 96 generated methods in `Markers.Generated.cs`, which is checked in.
+  `tools/GenMarkers.cs` wrote it and is kept for reference. The build does not run it.
 - The patterns start on a cache line, so no 32-byte load is split over two.
 
 No `unsafe` and no pointers in these two entries. The "extreme" loop uses `Unsafe.Add` behind one range check per
 call. Little-endian only, and I only ran them on x64.
 
-To build without Docker, the generator has to run first:
+To build and run without Docker:
+
+```
+dotnet run -c Release
+```
+
+Only a change to the generator needs it run again, and the new file committed:
 
 ```
 dotnet run --file tools/GenMarkers.cs -- Markers.Generated.cs
-dotnet run -c Release
 ```
 
 Output on a Ryzen 9 9950X, Windows 11, .NET 10, in Docker, one run:

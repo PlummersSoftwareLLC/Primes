@@ -2,4 +2,3 @@ bin/
 obj/
 .vs/
 .idea/
-Markers.Generated.cs
