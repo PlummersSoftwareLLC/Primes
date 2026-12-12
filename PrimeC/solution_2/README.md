@@ -1,4 +1,4 @@
-# C language solution by Daniel Spångberg
+# C language solution by Daniel Spångberg and msubra
 
 ![Algorithm](https://img.shields.io/badge/Algorithm-base-green)
 ![Algorithm](https://img.shields.io/badge/Algorithm-wheel-yellowgreen)
@@ -61,11 +61,30 @@ Also, running the sieves in parallel in different threads in an embarrassingly p
 
 5760of30030_epar - Implementation writing bits in style (2), embarrassingly parallel
 
+8of30_msubra_extend - Contributed by msubra. An 8-of-30 wheel implementation
+with two additional optimizations over the standard 8-of-30 approach:
+
+1. **Extended pre-sieve**: composites of 7, 11, 13, and 17 are pre-computed
+   as a 17017-byte template (lcm(7,11,13,17)) built inductively. For N=1,000,000
+   this reduces tiling to 2 memcpy calls and eliminates four marking passes per
+   iteration. The presieve is built as part of each sieve instance (inside the
+   timed loop) so each pass owns its own complete state.
+
+2. **Wide-tile vectorization**: for primes with stride ≤ 127, multiples are
+   marked by building a stride-byte tile, expanding it 16× into a wide tile
+   via O(log 16) doubling memcpy calls, then ORing across the sieve with
+   GCC auto-vectorized inner loops (AVX2 on x86-64).
+   Larger primes (stride > 127) use 8-deep strided scatter, which is faster
+   at those strides where the wide-tile scan cost exceeds scatter's L2 cost.
+   The stride is a runtime value — no hardcoded prime enumeration.
+
+Compiled with GCC (uses `#pragma GCC ivdep` for auto-vectorization; Clang uses `#pragma clang loop vectorize(enable)` via the same `VECTORIZE_HINT` macro). Command-line
+interface, `custom_atoll`, and oneshot mode adapted from PrimeCPP/solution_5.
 
 ## Run instructions
 You can use the Dockerfile - but the code (especially the parallel implementations) runs (much) slower in docker.
 
-First compile the code using the compile.sh script. Optimization parameters are at the beginning of the script. They are set up to use the gcc compiler.
+First compile the code using the compile.sh script. Optimization parameters are at the beginning of the script. All entries including the msubra variant are compiled with gcc.
 
 Then run the code using the run.sh script. (You can change the number of threads in the script, the default runs up to 4 threads on the parallel bit masking and the maximum number of cpus on the embarrassingly parallel implementation).
 
@@ -133,3 +152,59 @@ danielspaangberg_48of210_epar;19032;5.001211;4;algorithm=wheel,faithful=yes,bits
 danielspaangberg_480of2310_epar;19070;5.001330;4;algorithm=wheel,faithful=yes,bits=1
 danielspaangberg_5760of30030_epar;19314;5.001127;4;algorithm=wheel,faithful=yes,bits=1
 ```
+
+### msubra_8of30_extend — alternating runs from Docker image
+
+Medians of three alternating rounds (forward / reversed / forward) run from the
+Docker image. All entries compiled with gcc inside the image.
+
+---
+
+#### macOS — Intel i9-9980HK @ 2.40 GHz, Coffee Lake, AVX2, 16 logical / 8 physical cores (Docker Desktop Linux VM)
+
+Multi-threaded runs use 16 threads.
+
+| Entry | Threads | R1 (fwd) | R2 (rev) | R3 (fwd) | Median |
+|---|---|---|---|---|---|
+| `msubra_8of30_extend` | 1 | 66,969 | 66,073 | 64,962 | **66,073** |
+| `danielspaangberg_8of30` | 1 | 10,651 | 10,208 | 10,424 | **10,424** |
+| `danielspaangberg_8of30_owrb` | 1 | 12,234 | 11,868 | 12,040 | **12,040** |
+| `danielspaangberg_480of2310_owrb` | 1 | 12,686 | 13,108 | 13,192 | **13,108** |
+| `danielspaangberg_5760of30030_owrb` | 1 | 16,157 | 16,270 | 13,039 | **16,157** |
+| `msubra_8of30_extend` | 16 | 425,391 | 360,352 | 428,091 | **425,391** |
+| `danielspaangberg_8of30_epar` | 16 | 64,685 | 71,375 | 82,757 | **71,375** |
+| `danielspaangberg_5760of30030_epar` | 16 | 111,228 | 126,629 | 132,209 | **126,629** |
+
+Single-threaded: msubra_8of30_extend scores 66,073 passes vs 10,424 for
+danielspaangberg_8of30 (**+534%**) and 12,040 for danielspaangberg_8of30_owrb (**+449%**).
+
+Multi-threaded at 16 threads: msubra_8of30_extend scores 425,391 passes vs 71,375 for
+danielspaangberg_8of30_epar (**+496%**) and 126,629 for danielspaangberg_5760of30030_epar (**+236%**).
+
+---
+
+#### Linux — Intel Xeon X5650 @ 2.67 GHz, Westmere, SSE4.2 only, 24 logical / 12 physical cores (Docker on bare metal)
+
+Multi-threaded runs use 24 threads.
+
+| Entry | Threads | R1 (fwd) | R2 (rev) | R3 (fwd) | Median |
+|---|---|---|---|---|---|
+| `msubra_8of30_extend` | 1 | 44,579 | 44,578 | 44,592 | **44,579** |
+| `danielspaangberg_8of30` | 1 | 8,709 | 8,681 | 8,692 | **8,692** |
+| `danielspaangberg_8of30_owrb` | 1 | 9,804 | 9,795 | 9,795 | **9,795** |
+| `danielspaangberg_480of2310_owrb` | 1 | 15,662 | 15,650 | 15,649 | **15,650** |
+| `danielspaangberg_5760of30030_owrb` | 1 | 18,414 | 18,484 | 18,430 | **18,430** |
+| `msubra_8of30_extend` | 24 | 475,039 | 474,117 | 473,771 | **474,117** |
+| `danielspaangberg_8of30_epar` | 24 | 86,675 | 86,321 | 86,361 | **86,361** |
+| `danielspaangberg_5760of30030_epar` | 24 | 218,312 | 219,086 | 218,628 | **218,628** |
+
+Single-threaded: msubra_8of30_extend scores 44,579 passes vs 8,692 for
+danielspaangberg_8of30 (**+413%**) and 9,795 for danielspaangberg_8of30_owrb (**+355%**).
+
+Multi-threaded at 24 threads: msubra_8of30_extend scores 474,117 passes vs 86,361 for
+danielspaangberg_8of30_epar (**+449%**) and 218,628 for danielspaangberg_5760of30030_epar (**+117%**).
+
+The smaller single-threaded gain on the Xeon X5650 vs the Coffee Lake is expected: Westmere (2010)
+supports only SSE4.2 (128-bit SIMD). The wide-tile OR loop processes 256 bits per cycle on AVX2
+vs 128 bits on SSE4.2, roughly halving the vectorization benefit. The algorithmic gain is consistent
+across both platforms.
