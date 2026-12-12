@@ -4,6 +4,6 @@ WORKDIR /opt/app
 
 COPY . .
 
-RUN go generate && go build -gcflags="-B"
+RUN go build -gcflags="-B"
 
 ENTRYPOINT [ "./primego" ]
