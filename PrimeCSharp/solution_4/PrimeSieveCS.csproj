@@ -13,4 +13,9 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
+  <ItemGroup>
+    <!-- The generator is a separate file-based app. Its output, Markers.Generated.cs, is checked in. -->
+    <Compile Remove="tools/**" />
+  </ItemGroup>
+
 </Project>
