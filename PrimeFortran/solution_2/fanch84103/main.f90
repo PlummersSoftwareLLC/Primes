@@ -84,8 +84,8 @@ contains
          write (error_unit, '(3a)') 'FAILED final count check: ', variant_name(v), ' -- result discarded'
          error stop 3
       end if
-      write (output_unit, '(a,a,a,i0,a,f0.8,a)') LABEL_PREFIX, variant_name(v), ';', passes, ';', &
-         duration, ';1;algorithm=base,faithful=yes,bits=1'
+      write (output_unit, '(a,a,a,i0,a,f0.8,3a)') LABEL_PREFIX, variant_name(v), ';', passes, ';', &
+         duration, ';1;algorithm=', variant_algorithm(v), ',faithful=yes,bits=1'
       flush (output_unit)
    end subroutine benchmark
 

@@ -6,7 +6,7 @@ FORTRAN=gfortran
 #  -march=native just slows it down (?!)
 FORTRANFLAGS=-Ofast
 
-# Fanch84103's entries: one program, five variants (see README.md).
+# Fanch84103's entries: one program, six variants (see README.md).
 # fanch84103/kernels_generated.f90 is committed; it was written by
 # tools/gen_kernels.f90, which is not part of the build.
 FANCH_SRC=fanch84103/kernels_generated.f90 fanch84103/prime_sieve_mod.f90 fanch84103/main.f90

@@ -43,9 +43,9 @@ program gen_kernels
    call line('! Committed, not generated during the build. To regenerate:')
    call line('!   gfortran -o gen_kernels tools/gen_kernels.f90')
    if (all_starts) then
-      call line('!   ./gen_kernels kernels_generated.f90 --all-starts')
+      call line('!   ./gen_kernels ' // trim(out_path) // ' --all-starts')
    else
-      call line('!   ./gen_kernels kernels_generated.f90')
+      call line('!   ./gen_kernels ' // trim(out_path))
    end if
    call line('module kernels_generated')
    call line('   use, intrinsic :: iso_fortran_env, only: int8, int64')
