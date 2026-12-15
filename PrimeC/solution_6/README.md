@@ -64,7 +64,7 @@ Native AArch64 compatibility has been verified on a Raspberry Pi 4 Model B Rev 1
 
 Full bitmap and prime count verification passed with AddressSanitizer and UndefinedBehaviorSanitizer enabled, without source modifications.
 
-AArch64 Docker execution has not yet been tested.
+AArch64 Docker execution has also been successfully verified on the same Raspberry Pi 4 using the unmodified submission Dockerfile and the official GCC 14 container image. Both single-threaded and four-threaded execution returned the expected prime count of 78,498 on every worker.
 
 ## Verification
 
@@ -116,6 +116,20 @@ bilbs84-PrimeChatGPTC;49958;5.000239;4;algorithm=wheel,faithful=yes,bits=1
 |--------:|---------------------:|------------------:|
 | 1 | 3,506.85 | 3,506.85 |
 | 4 | 9,991.12 | 2,497.78 |
+
+### AArch64 — Raspberry Pi 4 (Docker)
+
+Benchmark results using the official GCC 14 container image.
+
+```text
+bilbs84-PrimeChatGPTC;18621;5.000340;1;algorithm=wheel,faithful=yes,bits=1
+bilbs84-PrimeChatGPTC;44538;5.000329;4;algorithm=wheel,faithful=yes,bits=1
+```
+
+| Threads | Aggregate passes/sec | Passes/sec/thread |
+|--------:|---------------------:|------------------:|
+| 1 | 3,723.95 | 3,723.95 |
+| 4 | 8,907.01 | 2,226.75 |
 
 ## Licence
 
