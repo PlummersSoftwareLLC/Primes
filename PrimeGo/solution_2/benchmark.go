@@ -50,7 +50,8 @@ func NewBenchmark(ce RaceConfigEntry) (*Benchmark, error) {
 		ce.BlockSize = DefaultBlockSize
 	}
 
-	if newStorage, ok = storageTypes[ce.StorageName]; !ok {
+	// A sieve that brings its own buffer has no storage in its config entry.
+	if newStorage, ok = storageTypes[ce.StorageName]; !ok && ce.StorageName != "" {
 		return nil, fmt.Errorf("storage type %v not found", ce.StorageName)
 	}
 
