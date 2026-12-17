@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+cd /app
+n=$(nproc)
+if [ "$n" -gt 256 ]; then n=256; fi
+./sieve 5 1000000 1
+if [ "$n" -gt 1 ]; then
+    if [ "$n" -gt 8 ]; then ./sieve 5 1000000 8; fi
+    ./sieve 5 1000000 "$n"
+fi
