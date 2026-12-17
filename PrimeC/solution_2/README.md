@@ -70,13 +70,17 @@ with two additional optimizations over the standard 8-of-30 approach:
    iteration. The presieve is built as part of each sieve instance (inside the
    timed loop) so each pass owns its own complete state.
 
-2. **Wide-tile vectorization**: for primes with stride ≤ 127, multiples are
-   marked by building a stride-byte tile, expanding it 16× into a wide tile
-   via O(log 16) doubling memcpy calls, then ORing across the sieve with
-   GCC auto-vectorized inner loops (AVX2 on x86-64).
-   Larger primes (stride > 127) use 8-deep strided scatter, which is faster
-   at those strides where the wide-tile scan cost exceeds scatter's L2 cost.
+2. **Wide-tile vectorization**: for primes with stride ≤ 143, multiples are
+   marked by building a stride-byte tile and expanding it 32× via doubling
+   memcpy calls. The periodic mask is ORed across the sieve starting at byte
+   zero, in blocks of stride × 32 bytes. This eliminates the scalar prefix
+   and aligns the AVX2 accesses when the bitmap is aligned. The prime itself
+   is then unmarked, since the periodic mask also includes it. An
+   auto-vectorizable loop handles other architectures and unaligned buffers.
+   Larger primes (stride > 143) retain the 8-deep strided scatter from p².
    The stride is a runtime value — no hardcoded prime enumeration.
+   The aligned small-factor marking and extended cutoff were contributed by
+   bilbs84, who independently developed and benchmarked these optimizations.
 
 Compiled with GCC (uses `#pragma GCC ivdep` for auto-vectorization; Clang uses `#pragma clang loop vectorize(enable)` via the same `VECTORIZE_HINT` macro). Command-line
 interface, `custom_atoll`, and oneshot mode adapted from PrimeCPP/solution_5.
@@ -153,7 +157,45 @@ danielspaangberg_480of2310_epar;19070;5.001330;4;algorithm=wheel,faithful=yes,bi
 danielspaangberg_5760of30030_epar;19314;5.001127;4;algorithm=wheel,faithful=yes,bits=1
 ```
 
-### msubra_8of30_extend — alternating runs from Docker image
+### msubra_8of30_extend — aligned small-factor marking
+
+Native Linux comparison on a shared Intel Xeon Platinum 8573C environment
+(9 visible logical CPUs, GCC 14.2.0, the flags from `compile.sh`).
+Three alternating five-second runs per build and thread count; median
+aggregate passes per second (not divided by thread count).
+
+| Threads | Original | Aligned tile | Improvement |
+|--------:|---------:|-------------:|------------:|
+| 1 | 17,324 | 19,116 | +10.3% |
+| 8 | 81,937 | 89,744 | +9.5% |
+
+These are native measurements from a shared environment, not Docker or
+dedicated-hardware results. All benchmark runs validated the prime count.
+
+### Aligned small-factor marking — Intel Core i9-11900KF
+
+Native Arch Linux, 8 physical cores / 16 logical CPUs.
+Both builds use the compiler flags from `compile.sh`.
+Median aggregate passes per second over three alternating
+five-second runs per configuration.
+
+| Threads | Original | Optimised | Improvement |
+|--------:|---------:|----------:|------------:|
+| 1 | 34,277.49 | 36,718.29 | +7.12% |
+| 8 | 271,871.69 | 289,481.30 | +6.48% |
+| 16 | 274,787.02 | 307,957.60 | +12.07% |
+
+Docker results on the same i9-11900KF, one run per configuration:
+
+```text
+msubra_8of30_extend;180062;5.00011;1;algorithm=wheel,faithful=yes,bits=1
+msubra_8of30_extend;1419808;5.00018;8;algorithm=wheel,faithful=yes,bits=1
+msubra_8of30_extend;1517501;5.00068;16;algorithm=wheel,faithful=yes,bits=1
+```
+
+### msubra_8of30_extend — original implementation (historical Docker results)
+
+These results precede the aligned small-factor marking optimization.
 
 Medians of three alternating rounds (forward / reversed / forward) run from the
 Docker image. All entries compiled with gcc inside the image.
