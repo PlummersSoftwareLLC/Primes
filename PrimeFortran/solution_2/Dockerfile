@@ -6,6 +6,7 @@ RUN apt-get update && apt-get -y install make gfortran \
 
 WORKDIR /opt/app
 COPY Makefile *.f08 ./
+COPY fanch84103/*.f90 ./fanch84103/
 
 RUN make all
 
