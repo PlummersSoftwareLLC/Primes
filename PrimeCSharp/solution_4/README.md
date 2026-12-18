@@ -32,7 +32,9 @@ Two entries from one class, `SieveHybrid.cs`. Both are single-threaded, 1-bit an
 - `pbednarcik-hybrid` is the base algorithm: every factor marks the whole buffer before the next one is searched.
 - `pbednarcik-hybrid-segmented` does the same marking one 32 KB segment at a time, so it stays in the L1 cache. Each
   factor stops at the end of a segment and continues in the next one. That makes it a segmented sieve, labelled
-  `other`.
+  `other`. The first factors it finds (3 to 13 for this sieve size) mark only the start of the buffer, and their
+  combined pattern is then copied over the rest, as `PrimeC/solution_5` does. Which factors those are follows from
+  the order they are found in and a size bound; no primes are written in the code.
 
 Most of the ideas are borrowed. The marking is @GordonBGood's "extreme-hybrid" ported to C#, and the run-time vector
 masks follow `PrimeCPP/solution_5`.
@@ -42,18 +44,20 @@ How the marking works:
 - One bit per odd number in a `byte[]`. A set bit means composite.
 - The next factor is found by testing the bits in order, up to the square root.
 - Marking starts at `factor * factor`. Which loop does it depends on the factor:
-  - **up to 95:** the pattern of multiples repeats every `factor` 256-bit vectors, so it is built once and OR-ed in,
-    one vector per store. It is built by marking 64 multiples and copying the rest. Where `Vector256` is not
-    accelerated (arm64) the same loop runs with `Vector128`, and with no vectors at all these factors use the word
-    loop.
+  - **up to 95:** the pattern of multiples repeats every `factor` vectors, so it is built once and OR-ed in, one
+    vector per store. It is built by marking 64 multiples and copying the rest. The vectors are the widest the
+    hardware accelerates: 512-bit with AVX-512, 256-bit with AVX2, 128-bit on arm64. With no vectors at all these
+    factors use the word loop.
   - **up to 129:** the same with 64-bit words. Each word is read once, gets its bits, and is written once.
-  - **above that:** the "extreme" loop, eight single-bit ORs per round with fixed masks and offsets.
+  - **above that:** the "extreme" loop, single-bit ORs with fixed masks and offsets, sixteen per round.
 - The word and "extreme" loops are 96 generated methods in `Markers.Generated.cs`, which is checked in.
   `tools/GenMarkers.cs` wrote it and is kept for reference. The build does not run it.
-- The patterns start on a cache line, so no 32-byte load is split over two.
+- The patterns start on a cache line, so no load is split over two.
+- The 512-bit loop was 10 to 15% faster than the 256-bit one for both entries on the machine below.
 
-No `unsafe` and no pointers in these two entries. The "extreme" loop uses `Unsafe.Add` behind one range check per
-call. Little-endian only, and I only ran them on x64.
+No `unsafe` and no pointers in these two entries. The 512-bit and "extreme" loops use `Unsafe.Add` behind one range
+check per run, and the class is `[SkipLocalsInit]`: its stack buffers are written before they are read. Little-endian
+only, and I only ran them on x64.
 
 To build and run without Docker:
 
@@ -70,16 +74,18 @@ dotnet run --file tools/GenMarkers.cs -- Markers.Generated.cs
 Output on a Ryzen 9 9950X, Windows 11, .NET 10, in Docker, one run:
 
 ```
-italytoast-dense-and-sparse;23856;5.0002;1;algorithm=base,faithful=yes,bits=1
-italytoast-stride8;28349;5.00015;1;algorithm=base,faithful=yes,bits=1
-italytoast-stride8-blocks16k;46856;5.00007;1;algorithm=base,faithful=yes,bits=1
-italytoast-stride8-blocks32k;47388;5.00003;1;algorithm=base,faithful=yes,bits=1
-italytoast-stride8-blocks64k;42477;5.00005;1;algorithm=base,faithful=yes,bits=1
-pbednarcik-hybrid;107417;5.00004;1;algorithm=base,faithful=yes,bits=1
-pbednarcik-hybrid-segmented;128583;5.00001;1;algorithm=other,faithful=yes,bits=1
+italytoast-dense-and-sparse;23839;5.00004;1;algorithm=base,faithful=yes,bits=1
+italytoast-stride8;28293;5.00009;1;algorithm=base,faithful=yes,bits=1
+italytoast-stride8-blocks16k;46860;5.00006;1;algorithm=base,faithful=yes,bits=1
+italytoast-stride8-blocks32k;47588;5.00006;1;algorithm=base,faithful=yes,bits=1
+italytoast-stride8-blocks64k;42517;5.00011;1;algorithm=base,faithful=yes,bits=1
+pbednarcik-hybrid;133768;5.00003;1;algorithm=base,faithful=yes,bits=1
+pbednarcik-hybrid-segmented;172979;5;1;algorithm=other,faithful=yes,bits=1
 ```
 
 Credits for these entries:
 
+- Mike Barber (@mike-barber), the original author of `PrimeRust/solution_1`, where the extreme-hybrid approach comes from.
 - @GordonBGood for the extreme and extreme-hybrid marking, and @serg-gini for the D version of it.
 - @davepl and Pol Marcet for the run-time vector masks in `PrimeCPP/solution_5`.
+- Rogier van Dam (@rogiervandam) for copying the combined pattern of the first factors, from `PrimeC/solution_5`.
