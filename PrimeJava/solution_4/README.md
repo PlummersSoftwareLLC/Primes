@@ -75,28 +75,32 @@ How the marking works:
 
 * One bit per odd number in a `byte[]`. A set bit means composite.
 * The next factor is found by testing the bits in order, up to the square root.
-* Marking starts at `factor * factor`. Small factors use a vector pattern: the pattern of multiples repeats every `factor` 256-bit vectors, so it is built once and OR-ed in, one vector per store. It is built by marking 64 multiples and copying the rest.
-* Larger factors use the "extreme" loop, eight single-bit ORs per round at fixed offsets.
+* Marking starts at `factor * factor`. Small factors use a vector pattern: the pattern of multiples repeats every `factor` vectors, so it is built and OR-ed in, one vector per store. It is built by marking 64 multiples and copying the rest. Only one pattern exists at a time; the segmented entries rebuild a factor's pattern in every segment, which is cheaper than allocating room for all of them in every pass.
+* Larger factors use the "extreme" loop, single-bit ORs at fixed offsets: sixteen per round with plain arrays, eight with `Unsafe`.
+* The segmented entries also combine the first factors they find, as `PrimeC/solution_5` does. While the product of those factors stays within 16384 bits, each one marks only a seed at the start of the buffer. The seed then holds their combined pattern, which repeats with that product as its period, and it is copied over the rest of the buffer before the next factor marks anything. The factors come from the sieve itself, no primes are written in the code, and on a sieve of 1,000,000 the group is the first five. The base entries do not do this.
 
 Some things are specific to Java:
 
-* **Vectors.** The small factors use the Vector API. It is still an incubator module, so `javac` and `java` need `--add-modules jdk.incubator.vector`.
+* **Vectors.** The small factors use the Vector API. It is still an incubator module, so `javac` and `java` need `--add-modules jdk.incubator.vector`. The vector width is the one the JVM prefers on the hardware (`ByteVector.SPECIES_PREFERRED`): 512 bits with AVX-512, 256 with AVX2, 128 with NEON. The pattern length follows it.
 * **Bounds checks.** The "extreme" loop writes eight bytes per round, and Java checks every one of them. The `-unsafe` entries do those writes through `sun.misc.Unsafe` behind one range check per call. The JDK has deprecated that access for removal, which is why they are entries of their own.
 * **Vector cutoff.** With the bounds checks the "extreme" loop costs more, so more factors are worth a vector pattern: up to 191 with plain arrays, up to 95 with `Unsafe`.
-* **Garbage collector.** The only garbage is one sieve per pass. `runSolution.sh` runs these entries with the serial collector and a small young generation.
+* **JVM settings.** The same as for the other entries. `runSolution.sh` only adds the module flag, and for the `-unsafe` entries `--sun-misc-unsafe-memory-access=allow`.
 
 Options of `PrimeSieveHybrid`, next to the ones above: `-segmented` and `-unsafe`.
 
-Output of these entries on a Ryzen 9 9950X, Windows 11, JDK 25, in Docker, one run:
+Output of these entries on a Ryzen 9 9950X, Windows 11, JDK 25, in Docker, with 512-bit vectors, the median of six runs:
 
 ```
-pbednarcik-hybrid;78333;5.000000;1;algorithm=base,faithful=yes,bits=1
-pbednarcik-hybrid-segmented;88440;5.000000;1;algorithm=other,faithful=yes,bits=1
-pbednarcik-hybrid-unsafe;101098;5.000000;1;algorithm=base,faithful=yes,bits=1
-pbednarcik-hybrid-unsafe-segmented;112418;5.000000;1;algorithm=other,faithful=yes,bits=1
+pbednarcik-hybrid;85556;5.000000;1;algorithm=base,faithful=yes,bits=1
+pbednarcik-hybrid-segmented;95632;5.000000;1;algorithm=other,faithful=yes,bits=1
+pbednarcik-hybrid-unsafe;94157;5.000000;1;algorithm=base,faithful=yes,bits=1
+pbednarcik-hybrid-unsafe-segmented;114032;5.000000;1;algorithm=other,faithful=yes,bits=1
 ```
+
+Limited to 128-bit vectors (`-XX:MaxVectorSize=16`) the same four do 73120, 80907, 88952 and 108824 passes.
 
 Credits for these entries:
 
+* Mike Barber (@mike-barber), the original author of `PrimeRust/solution_1`, where the extreme-hybrid approach comes from.
 * @GordonBGood for the extreme and extreme-hybrid marking, and @serg-gini for the D version of it.
 * @davepl and Pol Marcet for the run-time vector masks in `PrimeCPP/solution_5`.

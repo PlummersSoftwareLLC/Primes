@@ -2,6 +2,8 @@ import java.util.Arrays;
 import java.util.Locale;
 
 import jdk.incubator.vector.ByteVector;
+import jdk.incubator.vector.LongVector;
+import jdk.incubator.vector.VectorOperators;
 import jdk.incubator.vector.VectorSpecies;
 
 // The pbednarcik-hybrid entries. One bit per odd number in a byte[]: bit i is the number
@@ -9,11 +11,19 @@ import jdk.incubator.vector.VectorSpecies;
 //
 // Without -segmented it is the base algorithm: every factor marks the whole buffer before
 // the next one is searched. With -segmented the same marking is done one L1-sized segment
-// at a time, which makes it a segmented sieve and "other".
+// at a time, which makes it a segmented sieve and "other". The segmented run also lets the
+// first factors it finds mark only a seed and copies their combined pattern over the rest.
 // With -unsafe the "extreme" loop goes through sun.misc.Unsafe (PrimeSieveHybridUnsafe).
 public class PrimeSieveHybrid extends PrimeSieveBase {
-	private static final VectorSpecies<Byte> SPECIES = ByteVector.SPECIES_256;
+	// The widest vectors the hardware has: 64 bytes with AVX-512, 32 with AVX2, 16 with NEON.
+	private static final VectorSpecies<Byte> SPECIES = ByteVector.SPECIES_PREFERRED;
+	private static final int VECTOR_BYTES = SPECIES.length();
+	private static final int VECTOR_BITS = 8 * VECTOR_BYTES;
+	private static final int VECTOR_SHIFT = Integer.numberOfTrailingZeros(VECTOR_BITS);
 	private static final int SEGMENT_BYTES = 32 * 1024;
+	// Segmented only: the largest period of the group pattern, and the seed it is built in.
+	private static final int PATTERN_BITS = 1 << 14;
+	private static final int SEED_BITS = PATTERN_BITS + 1024;
 
 	private final int halfLimit; // how many odd numbers: 1, 3, 5, ... up to sieveSize
 	private final int vectorMax; // largest factor on the vector path
@@ -31,12 +41,12 @@ public class PrimeSieveHybrid extends PrimeSieveBase {
 		// With a bounds check on every byte the "extreme" loop costs more, so more factors
 		// are worth a vector pattern.
 		this.vectorMax = unchecked ? 95 : 191;
-		// The segmented run keeps the patterns of all its vector factors, 32 * factor bytes
-		// each. A factor gets one only while there is room left, so nothing here depends on
-		// which factors turn up. The whole-buffer run needs one pattern at a time.
-		this.maskBytes = !segmented ? 32 * vectorMax : unchecked ? 32 * 1024 : 120 * 1024;
-		// Rounded up to whole 256-bit vectors.
-		this.data = new byte[((halfLimit + 255) >> 8) << 5];
+		// Room for one pattern, `factor` vectors long. Both runs build a factor's pattern when
+		// they need it (the segmented run once per segment) instead of keeping them all: with
+		// 512-bit vectors all the patterns would take 240 KB, allocated and zeroed every pass.
+		this.maskBytes = VECTOR_BYTES * vectorMax;
+		// Rounded up to whole vectors.
+		this.data = new byte[((halfLimit + VECTOR_BITS - 1) >> VECTOR_SHIFT) * VECTOR_BYTES];
 	}
 
 	public void runSieve() {
@@ -87,46 +97,83 @@ public class PrimeSieveHybrid extends PrimeSieveBase {
 		int[] factors = new int[maxFactors];
 		int[] next = new int[maxFactors];
 
-		// The vector patterns are built once per pass. The factors with a pattern come first.
+		// One pattern at a time, rebuilt in every segment. The vector factors come first.
 		byte[] masks = new byte[maskBytes];
-		int[] maskAt = new int[maxFactors];
 		int vectorCount = 0;
-		int maskUsed = 0;
 
 		int found = 0;
 		int h = 1; // next candidate to check
 		boolean searching = true;
 		int segmentBits = segmentBytes * 8;
 
+		// The first factors found form a group while the product of their periods stays
+		// within PATTERN_BITS: each marks only the seed, and when the group closes their
+		// combined pattern is copied over the rest of the buffer. While the group is open the
+		// search stays inside the seed, the only range its members have marked.
+		int seedEnd = Math.min(SEED_BITS, limit);
+		boolean open = true;
+		int period = 1;
+
 		for (int segmentStart = 0; segmentStart < limit; segmentStart += segmentBits) {
 			int end = Math.min(segmentStart + segmentBits, limit);
 
 			for (int f = 0; f < vectorCount; f++) {
-				next[f] = markVector(data, factors[f], next[f], end, masks, maskAt[f]);
+				int factor = factors[f];
+				Arrays.fill(masks, 0, 8 * factor, (byte) 0);
+				buildMasks(masks, 0, factor);
+				next[f] = markVector(data, factor, next[f], end, masks, 0);
 			}
 			for (int f = vectorCount; f < found; f++) {
 				next[f] = markLarge(data, factors[f], next[f], end);
 			}
 
 			while (searching) {
-				while (h < end && (data[h >> 3] & (1 << (h & 7))) != 0) {
+				int searchEnd = open ? seedEnd : end;
+				while (h < searchEnd && (data[h >> 3] & (1 << (h & 7))) != 0) {
 					h++;
 				}
-				if (h >= end) {
+				if (h >= searchEnd) {
+					if (open) {
+						open = false;
+						copyPattern(data, seedEnd, limit, period);
+						continue;
+					}
 					break; // the search continues in the next segment
 				}
 				int factor = 2 * h + 1;
 				int start = 2 * h * (h + 1); // index of factor * factor
 				if (start >= limit) {
+					if (open) {
+						open = false;
+						copyPattern(data, seedEnd, limit, period);
+					}
 					searching = false;
 					break;
 				}
+				if (open) {
+					if (period * factor <= PATTERN_BITS && start + period * factor <= seedEnd) {
+						// A member: marks the seed only, and is not carried into later segments.
+						period *= factor;
+						if (factor <= vectorMax) {
+							Arrays.fill(masks, 0, 8 * factor, (byte) 0);
+							buildMasks(masks, 0, factor);
+							markVector(data, factor, start, seedEnd, masks, 0);
+						} else {
+							markLarge(data, factor, start, seedEnd);
+						}
+						h++;
+						continue;
+					}
+					// The first factor that does not fit closes the group before it marks.
+					open = false;
+					copyPattern(data, seedEnd, limit, period);
+				}
 				factors[found] = factor;
-				if (factor <= vectorMax && maskUsed + 32 * factor <= masks.length) {
-					buildMasks(masks, maskUsed, factor);
-					maskAt[vectorCount++] = maskUsed;
-					next[found] = markVector(data, factor, start, end, masks, maskUsed);
-					maskUsed += 32 * factor;
+				if (factor <= vectorMax) {
+					Arrays.fill(masks, 0, 8 * factor, (byte) 0);
+					buildMasks(masks, 0, factor);
+					vectorCount++;
+					next[found] = markVector(data, factor, start, end, masks, 0);
 				} else {
 					next[found] = markLarge(data, factor, start, end);
 				}
@@ -136,32 +183,33 @@ public class PrimeSieveHybrid extends PrimeSieveBase {
 		}
 	}
 
-	// Writes the pattern of factor into 32 * factor bytes, the first 8 * factor of them
-	// zeroed: 64 marks, then two copies.
+	// Writes the pattern of factor, `factor` vectors long, the first 8 * factor bytes of it
+	// zeroed: 64 marks, then copies that double it up to the full length.
 	static void buildMasks(byte[] masks, int at, int factor) {
 		for (int j = factor >> 1; j < 64 * factor; j += factor) {
 			masks[at + (j >> 3)] |= (byte) (1 << (j & 7));
 		}
-		System.arraycopy(masks, at, masks, at + 8 * factor, 8 * factor);
-		System.arraycopy(masks, at, masks, at + 16 * factor, 16 * factor);
+		for (int n = 8 * factor; n < VECTOR_BYTES * factor; n *= 2) {
+			System.arraycopy(masks, at, masks, at + n, n);
+		}
 	}
 
-	// Small factors, 256 bits at a time. The pattern repeats after `factor` vectors.
+	// Small factors, one vector at a time. The pattern repeats after `factor` vectors.
 	static int markVector(byte[] data, int factor, int idx, int limit, byte[] masks, int maskAt) {
-		int v0 = (idx + 255) >> 8; // first whole vector at or after idx
-		int v1 = limit >> 8;       // end of the whole vectors below limit
+		int v0 = (idx + VECTOR_BITS - 1) >> VECTOR_SHIFT; // first whole vector at or after idx
+		int v1 = limit >> VECTOR_SHIFT;                   // end of the whole vectors below limit
 		if (v0 >= v1) {
 			return markEach(data, factor, idx, limit);
 		}
-		idx = markEach(data, factor, idx, v0 << 8);
+		idx = markEach(data, factor, idx, v0 << VECTOR_SHIFT);
 
 		// Runs of vectors up to the end of the pattern, then start over.
-		int period = factor * 32;
-		int at = v0 % factor * 32;
-		for (int offset = v0 * 32, stop = v1 * 32; offset < stop; at = 0) {
+		int period = factor * VECTOR_BYTES;
+		int at = v0 % factor * VECTOR_BYTES;
+		for (int offset = v0 * VECTOR_BYTES, stop = v1 * VECTOR_BYTES; offset < stop; at = 0) {
 			int n = Math.min(period - at, stop - offset);
 			int mask = maskAt + at;
-			for (int i = 0; i < n; i += 32) {
+			for (int i = 0; i < n; i += VECTOR_BYTES) {
 				ByteVector.fromArray(SPECIES, data, offset + i)
 						.or(ByteVector.fromArray(SPECIES, masks, mask + i))
 						.intoArray(data, offset + i);
@@ -170,9 +218,45 @@ public class PrimeSieveHybrid extends PrimeSieveBase {
 		}
 
 		// Skip to the first multiple after the vectors and finish bit by bit.
-		int gap = (v1 << 8) - idx;
+		int gap = (v1 << VECTOR_SHIFT) - idx;
 		idx += (gap + factor - 1) / factor * factor;
 		return markEach(data, factor, idx, limit);
+	}
+
+	// Sets every bit from `from` (a multiple of 8) up to `to` to the bit `period` places
+	// earlier, in order, so the pattern of the seed repeats. Whole bytes: the bits past `to`
+	// in the last byte are past the sieve's end and never read.
+	static void copyPattern(byte[] data, int from, int to, int period) {
+		if (period <= 1 || from >= to) {
+			return;
+		}
+		int b = from >> 3;
+		int bEnd = (to + 7) >> 3;
+		int back = (period + 7) >> 3; // source byte = b - back, shifted right by `shift`
+		int shift = -period & 7;
+		if (back < 2) {
+			for (int i = from; i < to; i++) {
+				if ((data[(i - period) >> 3] & (1 << ((i - period) & 7))) != 0) {
+					data[i >> 3] |= (byte) (1 << (i & 7));
+				}
+			}
+			return;
+		}
+		if (back > VECTOR_BYTES) {
+			// Each 64-bit lane: the long at the source byte shifted right, with the long one
+			// byte later shifted left filling the top. Both read bits already final.
+			for (int vEnd = bEnd - VECTOR_BYTES; b <= vEnd; b += VECTOR_BYTES) {
+				LongVector lo = ByteVector.fromArray(SPECIES, data, b - back).reinterpretAsLongs();
+				LongVector hi = ByteVector.fromArray(SPECIES, data, b - back + 1).reinterpretAsLongs();
+				lo.lanewise(VectorOperators.LSHR, shift)
+						.or(hi.lanewise(VectorOperators.LSHL, 8 - shift))
+						.reinterpretAsBytes()
+						.intoArray(data, b);
+			}
+		}
+		for (; b < bEnd; b++) {
+			data[b] = (byte) (((data[b - back] & 0xFF) >>> shift) | (data[b - back + 1] << (8 - shift)));
+		}
 	}
 
 	// Large factors: the "extreme" loop, then the rest one at a time.
@@ -205,7 +289,8 @@ public class PrimeSieveHybrid extends PrimeSieveBase {
 		byte m7 = (byte) (1 << ((r + 7 * p) & 7));
 		int i = idx >> 3;
 		int end = (limit >> 3) - o7;
-		for (; i < end; i += p) {
+		// Sixteen marks per round: the next eight sit p bytes further with the same bits.
+		for (; i < end - p; i += 2 * p) {
 			data[i] |= m0;
 			data[i + o1] |= m1;
 			data[i + o2] |= m2;
@@ -214,6 +299,26 @@ public class PrimeSieveHybrid extends PrimeSieveBase {
 			data[i + o5] |= m5;
 			data[i + o6] |= m6;
 			data[i + o7] |= m7;
+			int j = i + p;
+			data[j] |= m0;
+			data[j + o1] |= m1;
+			data[j + o2] |= m2;
+			data[j + o3] |= m3;
+			data[j + o4] |= m4;
+			data[j + o5] |= m5;
+			data[j + o6] |= m6;
+			data[j + o7] |= m7;
+		}
+		if (i < end) {
+			data[i] |= m0;
+			data[i + o1] |= m1;
+			data[i + o2] |= m2;
+			data[i + o3] |= m3;
+			data[i + o4] |= m4;
+			data[i + o5] |= m5;
+			data[i + o6] |= m6;
+			data[i + o7] |= m7;
+			i += p;
 		}
 		return i << 3 | r;
 	}
