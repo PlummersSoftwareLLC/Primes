@@ -104,3 +104,4 @@ Credits for these entries:
 * Mike Barber (@mike-barber), the original author of `PrimeRust/solution_1`, where the extreme-hybrid approach comes from.
 * @GordonBGood for the extreme and extreme-hybrid marking, and @serg-gini for the D version of it.
 * @davepl and Pol Marcet for the run-time vector masks in `PrimeCPP/solution_5`.
+* Rogier van Dam (@rogiervandam) for copying the combined pattern of the first factors, from `PrimeC/solution_5`.
