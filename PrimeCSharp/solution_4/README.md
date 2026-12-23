@@ -52,7 +52,8 @@ How the marking works:
   - **above that:** the "extreme" loop, single-bit ORs with fixed masks and offsets, sixteen per round.
 - The word and "extreme" loops are 96 generated methods in `Markers.Generated.cs`, which is checked in.
   `tools/GenMarkers.cs` wrote it and is kept for reference. The build does not run it.
-- The patterns start on a cache line, so no load is split over two.
+- The buffer and the patterns start on a cache line, so the marking splits no vector over two. .NET aligns an
+  array to 8 bytes only, so the buffer is allocated 63 bytes larger and the sieve starts at the first line in it.
 - The 512-bit loop was 10 to 15% faster than the 256-bit one for both entries on the machine below.
 
 No `unsafe` and no pointers in these two entries. The 512-bit and "extreme" loops use `Unsafe.Add` behind one range

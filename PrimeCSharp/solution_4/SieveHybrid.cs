@@ -52,6 +52,8 @@ public sealed class SieveHybrid : ISieve
     private readonly int _halfLimit; // how many odd numbers: 1, 3, 5, ... up to sieveSize
     private readonly int _vectorMax; // 0 = no vectors
     private readonly byte[] _bits;
+    private readonly int _offset; // the sieve is the _length bytes of _bits from here
+    private readonly int _length;
     private bool _segmented;
 
     public SieveHybrid(int size, int vectorDenseMax = DefaultVectorDenseMax)
@@ -62,7 +64,13 @@ public sealed class SieveHybrid : ISieve
         _vectorMax = Vector128.IsHardwareAccelerated ? vectorDenseMax : 0;
         _halfLimit = (int)(((long)size + 1) / 2);
         // Rounded up to whole 256-bit vectors.
-        _bits = new byte[(int)(((long)_halfLimit + 255) >> 8 << 5)];
+        _length = (int)(((long)_halfLimit + 255) >> 8 << 5);
+        // An array can start at any multiple of 8 bytes, and off a cache line every 512-bit
+        // store of the marking is split over two. With 63 bytes to spare the sieve can start on
+        // a line. If the GC moves the array later, only the speed is lost.
+        _bits = new byte[_length + 63];
+        nint address = Unsafe.ByteOffset(ref Unsafe.NullRef<byte>(), ref MemoryMarshal.GetArrayDataReference(_bits));
+        _offset = (int)(-address & 63);
     }
 
     public uint SieveSize => (uint)_sieveSize;
@@ -73,7 +81,7 @@ public sealed class SieveHybrid : ISieve
 
     public SieveHybrid RunSieve()
     {
-        Span<byte> bytes = _bits;
+        Span<byte> bytes = _bits.AsSpan(_offset, _length);
         var words = MemoryMarshal.Cast<byte, ulong>(bytes);
         int limit = _halfLimit;
         if (limit < 2)
@@ -105,7 +113,7 @@ public sealed class SieveHybrid : ISieve
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(segmentBytes, 1);
         _segmented = true;
-        Span<byte> bytes = _bits;
+        Span<byte> bytes = _bits.AsSpan(_offset, _length);
         var words = MemoryMarshal.Cast<byte, ulong>(bytes);
         int limit = _halfLimit;
         if (limit < 2)
@@ -449,7 +457,7 @@ public sealed class SieveHybrid : ISieve
         if ((n & 1) == 0)
             return n == 2;
         int i = n >> 1;
-        return (_bits[i >> 3] & (1 << (i & 7))) == 0;
+        return (_bits[_offset + (i >> 3)] & (1 << (i & 7))) == 0;
     }
 
     public IEnumerable<uint> EnumeratePrimes()
@@ -457,7 +465,7 @@ public sealed class SieveHybrid : ISieve
         if (_sieveSize >= 2)
             yield return 2;
         for (int i = 1; i < _halfLimit; i++)
-            if ((_bits[i >> 3] & (1 << (i & 7))) == 0)
+            if ((_bits[_offset + (i >> 3)] & (1 << (i & 7))) == 0)
                 yield return (uint)(2 * i + 1);
     }
 
@@ -466,7 +474,7 @@ public sealed class SieveHybrid : ISieve
         if (_sieveSize < 2)
             return 0;
 
-        ReadOnlySpan<ulong> words = MemoryMarshal.Cast<byte, ulong>(_bits);
+        ReadOnlySpan<ulong> words = MemoryMarshal.Cast<byte, ulong>(_bits.AsSpan(_offset, _length));
         int composites = 0;
         int full = _halfLimit >> 6;
 
