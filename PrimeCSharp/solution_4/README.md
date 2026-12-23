@@ -44,16 +44,19 @@ How the marking works:
 - One bit per odd number in a `byte[]`. A set bit means composite.
 - The next factor is found by testing the bits in order, up to the square root.
 - Marking starts at `factor * factor`. Which loop does it depends on the factor:
-  - **up to 95:** the pattern of multiples repeats every `factor` vectors, so it is built once and OR-ed in, one
-    vector per store. It is built by marking 64 multiples and copying the rest. The vectors are the widest the
-    hardware accelerates: 512-bit with AVX-512, 256-bit with AVX2, 128-bit on arm64. With no vectors at all these
-    factors use the word loop.
+  - **up to 95:** the pattern of multiples repeats every `factor` vectors and is OR-ed in, one vector per store. The
+    patterns are built once, when the program starts, for every odd number from 3 to 95, prime or not. The sieve
+    still finds each factor itself; the factor only picks its pattern. A pattern is built by marking 64 multiples and
+    copying the rest. The vectors are the widest the hardware accelerates: 512-bit with AVX-512, 256-bit with AVX2,
+    128-bit on arm64. With no vectors at all these factors use the word loop.
   - **up to 129:** the same with 64-bit words. Each word is read once, gets its bits, and is written once.
   - **above that:** the "extreme" loop, single-bit ORs with fixed masks and offsets, sixteen per round.
 - The word and "extreme" loops are 96 generated methods in `Markers.Generated.cs`, which is checked in.
   `tools/GenMarkers.cs` wrote it and is kept for reference. The build does not run it.
 - The buffer and the patterns start on a cache line, so the marking splits no vector over two. .NET aligns an
   array to 8 bytes only, so the buffer is allocated 63 bytes larger and the sieve starts at the first line in it.
+- The buffer is a whole number of 512-bit vectors long, so the last vector is OR-ed whole too. That can set bits
+  above the limit, which are never read as numbers.
 - The 512-bit loop was 10 to 15% faster than the 256-bit one for both entries on the machine below.
 
 No `unsafe` and no pointers in these two entries. The 512-bit and "extreme" loops use `Unsafe.Add` behind one range
