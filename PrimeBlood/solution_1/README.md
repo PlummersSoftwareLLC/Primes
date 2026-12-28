@@ -108,3 +108,7 @@ Validation goes to standard error.
 alexziskind1_blood_odd primes: 78498 (valid)
 alexziskind1_blood_w30 primes: 78498 (valid)
 ```
+
+## License
+
+This Blood solution is licensed under [BSD-3-Clause](LICENSE).
