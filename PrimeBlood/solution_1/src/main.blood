@@ -2,124 +2,206 @@ namespace primes
 
 priv struct Sieve {
     limit: u64,
+    wheel: bool,
     composite: Vec<u8>,
 }
 
-priv fn Sieve.new(limit: u64) -> Sieve {
-    // Index i represents odd number 2*i+1, including 1 (not prime).
-    let size = limit / 2 + limit % 2
-    let composite = Vec.filled<u8>(size, 0)
-    if size > 0 { composite[0] = 1 }
-    Sieve { limit, composite }
+// Each byte covers either eight odds or the eight residues coprime to 30.
+priv fn Sieve.new(limit: u64, wheel: bool) -> Sieve {
+    let stride: u64 = if wheel { 30 } else { 16 }
+    let bytes = limit / stride + (if limit % stride == 0 { 0 } else { 1 })
+    let composite = Vec.filled<u8>(bytes, 0)
+    if bytes > 0 { composite[0] = 1 } // 1 is not prime.
+    Sieve { limit, wheel, composite }
 }
 
-priv fn Sieve.run(mut sieve: Sieve) {
-    // Revisit the factors for each block so the writes stay close together.
-    let block_size: u64 = 64 * 1024
-    let size = sieve.composite.len()
-    let start: u64 = 0
-    while start < size {
-        let end = std.num.min(start + block_size, size)
-        let factor: u64 = 3
-        while factor * factor / 2 < end {
-            if sieve.composite[factor / 2] == 0 {
-                let index = factor * factor / 2
-                if index < start {
-                    // Round up to the first odd multiple in this block.
-                    index += ((start - index + factor - 1) / factor) * factor
-                }
-                // An index step of factor advances by 2 * factor in number space.
-                // Mark eight separate multiples, then finish the short tail.
-                while index + 7 * factor < end {
-                    sieve.composite[index] = 1
-                    sieve.composite[index + factor] = 1
-                    sieve.composite[index + 2 * factor] = 1
-                    sieve.composite[index + 3 * factor] = 1
-                    sieve.composite[index + 4 * factor] = 1
-                    sieve.composite[index + 5 * factor] = 1
-                    sieve.composite[index + 6 * factor] = 1
-                    sieve.composite[index + 7 * factor] = 1
-                    index += 8 * factor
-                }
-                while index < end {
-                    sieve.composite[index] = 1
-                    index += factor
-                }
-            }
-            factor += 2
-        }
-        start = end
+priv fn wheel_bit(n: u64) -> u8 {
+    match n % 30 {
+        1 => 1, 7 => 2, 11 => 4, 13 => 8,
+        17 => 16, 19 => 32, 23 => 64, 29 => 128,
+        _ => 0,
     }
 }
 
-priv fn Sieve.count(sieve: Sieve) -> u64 {
-    let count: u64 = if sieve.limit >= 2 { 1 } else { 0 }
-    for i in 1..sieve.composite.len() {
-        if sieve.composite[i] == 0 { count += 1 }
-    }
-    count
-}
-
-priv fn calculate(limit: u64) -> Sieve {
-    let sieve = Sieve.new(limit)
-    sieve.run()
-    sieve
-}
-
-pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host } {
-        let start = std.time.Timer.start()
-        let passes: u64 = 0
-        let (last, elapsed) = loop {
-            let sieve = calculate(1000000)
-            passes += 1
-            let ns = start.elapsed_ns()
-            if ns >= 5000000000 { break (sieve, ns) }
-        }
-        let count = last.count()
-        if count != 78498 {
-            std.sys.Stdio.eprintln("Invalid sieve: $count primes")
-            return 1
-        }
-        let seconds = elapsed / 1000000000
-        let fraction = elapsed % 1000000000
-        // Left-pad the nanosecond fraction to nine decimal digits.
-        let digits = "${1000000000 + fraction}"
-        let decimal = digits[1..10]
-        std.sys.Stdio.eprintln("Primes: $count (valid)")
-        std.sys.Stdio.write_out("alexziskind1_blood;$passes;$seconds.$decimal;1;algorithm=base,faithful=yes,bits=8\n")?
-        0
-    }
-}
-
-test "known prime counts" {
-    assert calculate(0).count() == 0
-    assert calculate(1).count() == 0
-    assert calculate(2).count() == 1
-    assert calculate(3).count() == 2
-    assert calculate(9).count() == 4
-    assert calculate(10).count() == 4
-    assert calculate(100).count() == 25
-    assert calculate(1000).count() == 168
-    assert calculate(1000000).count() == 78498
+priv fn odd_bit(n: u64) -> u8 {
+    1u8 << ((n / 2) % 8).to_u8()
 }
 
 priv fn Sieve.is_prime(sieve: Sieve, n: u64) -> bool {
     if n > sieve.limit || n < 2 { return false }
     if n == 2 { return true }
-    if n % 2 == 0 { return false }
-    sieve.composite[n / 2] == 0
+    if sieve.wheel {
+        if n == 3 || n == 5 { return true }
+        let bit = wheel_bit(n)
+        return bit != 0 && (sieve.composite[n / 30] & bit) == 0
+    }
+    n % 2 != 0 && (sieve.composite[n / 16] & odd_bit(n)) == 0
 }
 
-test "individual flags and inclusive odd endpoint" {
-    let sieve = calculate(49)
-    let expected: Vec<u64> = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47]
-    for n in 0..=49 {
-        assert sieve.is_prime(n) == expected.contains(n)
+@inline(always)
+priv fn merge(mut flags: [u8], at: u64, masks: [u8], offset: u64) {
+    let old = std.simd.u8x64.load(flags, at)
+    let mask = std.simd.u8x64.load(masks, offset)
+    std.simd.u8x64.store(old | mask, mut flags, at)
+}
+
+// Multiples of p repeat every p bytes. Expand one period to a whole
+// number of 64-byte vectors so every repetition starts on a vector boundary.
+@inline(always)
+priv fn Sieve.mark_dense(mut sieve: Sieve, p: u64) {
+    let span = 64 * p
+    let masks = Vec.filled<u8>(span, 0)
+    if sieve.wheel {
+        for k in [1u64, 7, 11, 13, 17, 19, 23, 29] {
+            let product = p * k
+            masks[product / 30] |= wheel_bit(product)
+        }
+    } else {
+        for i in 0..8 {
+            let product = p * (2 * i + 1)
+            masks[product / 16] |= odd_bit(product)
+        }
     }
-    assert !sieve.is_prime(53)
-    assert calculate(53).is_prime(53)
-    assert calculate(1).composite[0] == 1
+    let copied = p
+    while copied < span {
+        masks.copy_within(copied, 0, copied)
+        copied *= 2
+    }
+
+    let end = sieve.composite.len()
+    let flags = sieve.composite.items.slice_mut(0, end)
+    let offset: u64 = 0
+    while offset + span <= end {
+        let j: u64 = 0
+        while j < span {
+            merge(mut flags, offset + j, masks, j)
+            j += 64
+        }
+        offset += span
+    }
+    let j: u64 = 0
+    while offset + j + 64 <= end {
+        merge(mut flags, offset + j, masks, j)
+        j += 64
+    }
+    while offset + j < end {
+        flags[offset + j] |= masks[j]
+        j += 1
+    }
+    // The pattern includes 1 * p. Restore the factor we just found.
+    if sieve.wheel {
+        flags[p / 30] ^= wheel_bit(p)
+    } else {
+        flags[p / 16] ^= odd_bit(p)
+    }
+}
+
+// Adding 16 or 30 to the multiplier advances the product by p bytes
+// without changing the bit position. Padding in the final byte is ignored.
+@inline(always)
+priv fn Sieve.mark_stream(mut sieve: Sieve, start: u64, p: u64, mask: u8) {
+    let end = sieve.composite.len()
+    let byte = start
+    while byte + 7 * p < end {
+        sieve.composite[byte] |= mask
+        sieve.composite[byte + p] |= mask
+        sieve.composite[byte + 2 * p] |= mask
+        sieve.composite[byte + 3 * p] |= mask
+        sieve.composite[byte + 4 * p] |= mask
+        sieve.composite[byte + 5 * p] |= mask
+        sieve.composite[byte + 6 * p] |= mask
+        sieve.composite[byte + 7 * p] |= mask
+        byte += 8 * p
+    }
+    while byte < end {
+        sieve.composite[byte] |= mask
+        byte += p
+    }
+}
+
+@inline(always)
+priv fn Sieve.run(mut sieve: Sieve) {
+    let p: u64 = if sieve.wheel { 7 } else { 3 }
+    while p * p <= sieve.limit {
+        if sieve.is_prime(p) {
+            if p < 64 {
+                sieve.mark_dense(p)
+            } else if sieve.wheel {
+                // Start at p squared and visit one multiplier of each residue.
+                let k = p
+                while k < p + 30 {
+                    if wheel_bit(k) != 0 {
+                        let product = p * k
+                        sieve.mark_stream(product / 30, p, wheel_bit(product))
+                    }
+                    k += 2
+                }
+            } else {
+                let k = p
+                while k < p + 16 {
+                    let product = p * k
+                    sieve.mark_stream(product / 16, p, odd_bit(product))
+                    k += 2
+                }
+            }
+        }
+        p += 2
+    }
+}
+
+priv fn Sieve.count(sieve: Sieve) -> u64 {
+    let count: u64 = if sieve.limit >= 2 { 1 } else { 0 }
+    let n: u64 = 3
+    while n <= sieve.limit {
+        if sieve.is_prime(n) { count += 1 }
+        n += 2
+    }
+    count
+}
+
+@inline(always)
+priv fn calculate(limit: u64, wheel: bool) -> Sieve {
+    let sieve = Sieve.new(limit, wheel)
+    sieve.run()
+    sieve
+}
+
+priv fn benchmark(wheel: bool) -> u8 needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let start = std.time.Timer.start()
+    let passes: u64 = 0
+    let (last, elapsed) = loop {
+        let sieve = calculate(1000000, wheel)
+        passes += 1
+        let ns = start.elapsed_ns()
+        if ns >= 5000000000 { break (sieve, ns) }
+    }
+    let count = last.count()
+    if count != 78498 {
+        std.sys.Stdio.eprintln("Invalid sieve: $count primes")
+        return 1
+    }
+    let seconds = elapsed / 1000000000
+    let digits = "${1000000000 + elapsed % 1000000000}"
+    let decimal = digits[1..10]
+    let label = if wheel { "alexziskind1_blood_w30" } else { "alexziskind1_blood_odd" }
+    let algorithm = if wheel { "wheel" } else { "other" }
+    std.sys.Stdio.eprintln("$label primes: $count (valid)")
+    std.sys.Stdio.write_out("$label;$passes;$seconds.$decimal;1;algorithm=$algorithm,faithful=yes,bits=1\n")?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--odd" { return benchmark(false)? }
+        if args.len() == 1 && args[0] == "--wheel" { return benchmark(true)? }
+        if args.len() != 0 {
+            std.sys.Stdio.eprintln("Usage: primeblood [--odd | --wheel]")
+            return 2
+        }
+        if benchmark(false)? != 0 { return 1 }
+        benchmark(true)?
+    }
 }
 
 priv fn prime_by_division(n: u64) -> bool {
@@ -133,19 +215,54 @@ priv fn prime_by_division(n: u64) -> bool {
     true
 }
 
-test "all flags agree with trial division across blocks and the final partial block" {
-    let sieve = calculate(1000000)
-    assert sieve.composite.len() == 500000
-    for n in 0..=sieve.limit {
-        assert sieve.is_prime(n) == prime_by_division(n)
+test "known prime counts" {
+    for wheel in [false, true] {
+        assert calculate(0, wheel).count() == 0
+        assert calculate(1, wheel).count() == 0
+        assert calculate(2, wheel).count() == 1
+        assert calculate(3, wheel).count() == 2
+        assert calculate(9, wheel).count() == 4
+        assert calculate(10, wheel).count() == 4
+        assert calculate(100, wheel).count() == 25
+        assert calculate(1000, wheel).count() == 168
+        assert calculate(1000000, wheel).count() == 78498
     }
 }
 
-test "odd limits at a block boundary and at a prime square" {
-    for limit in [131071u64, 131073, 131075, 134687, 134689] {
-        let sieve = calculate(limit)
-        assert sieve.composite.len() == limit / 2 + 1
-        assert sieve.is_prime(limit) == prime_by_division(limit)
-        assert !sieve.is_prime(limit + 2)
+test "every flag agrees with trial division through one million" {
+    let odds = calculate(1000000, false)
+    let wheel = calculate(1000000, true)
+    assert odds.composite.len() == 62500
+    assert wheel.composite.len() == 33334
+    for n in 0..=1000000 {
+        let expected = prime_by_division(n)
+        assert odds.is_prime(n) == expected
+        assert wheel.is_prime(n) == expected
+    }
+}
+
+test "small limits include their endpoint and exclude padding" {
+    let expected: u64 = 0
+    for n in 0..=130 {
+        if prime_by_division(n) { expected += 1 }
+        for wheel in [false, true] {
+            let sieve = calculate(n, wheel)
+            assert sieve.count() == expected
+            assert sieve.is_prime(n) == prime_by_division(n)
+            assert !sieve.is_prime(n + 1)
+            assert !sieve.is_prime(n + 2)
+        }
+    }
+}
+
+test "vector boundaries, full periods, prime squares and sparse tails" {
+    for limit in [1023u64, 1024, 1025, 1919, 1920, 1921, 3071, 3072, 3073,
+                  3721, 4488, 4489, 4490, 13439, 13440, 13441, 134689] {
+        for wheel in [false, true] {
+            let sieve = calculate(limit, wheel)
+            for n in 0..=limit {
+                assert sieve.is_prime(n) == prime_by_division(n)
+            }
+        }
     }
 }

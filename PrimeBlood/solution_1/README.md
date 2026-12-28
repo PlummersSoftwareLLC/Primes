@@ -1,24 +1,38 @@
 # Blood solution by alexziskind1
 
-This single-threaded Sieve of Eratosthenes uses one byte per odd candidate.
-Index `i` represents `2 * i + 1`. A set byte marks a composite or 1.
-The count includes 2 separately.
+Both single-threaded implementations of the Sieve of Eratosthenes store
+one bit per candidate in a byte vector. They use Blood v0.0.26 and its
+standard SIMD operations. A set bit marks a composite or 1.
 
-Each pass allocates a new `Sieve` and a zero-filled vector sized from the
-inclusive limit. At one million the vector holds 500,000 bytes. To keep
-writes local, the sieve visits this vector in 64 KiB blocks. In each block
-it scans odd factors from 3 while their squares fit below the block's upper
-bound. The sieve itself identifies prime factors. Marking starts at the
-factor's square or the first odd multiple in the block, whichever is later.
-The inner loop marks eight successive odd multiples individually and finishes
-the remainder one at a time.
+| Option | Candidates in each byte | Flag bytes at 1,000,000 | Algorithm tag |
+| --- | --- | ---: | --- |
+| `--odd` | Eight successive odd numbers | 62,500 | `other` |
+| `--wheel` | Residues 1, 7, 11, 13, 17, 19, 23 and 29 modulo 30 | 33,334 | `wheel` |
 
-Blood implements the sieve, monotonic timer, pass counting and reporting.
-Each pass returns the complete sieve. The timer stops after the first pass
-that reaches five seconds. Only then does the program count the primes in
-the final sieve and check for 78,498. A mismatch returns a nonzero status.
+Each pass creates a new `Sieve` and allocates its flag vector from the
+inclusive limit. The odd sieve handles 2 separately. The wheel handles
+2, 3 and 5 separately. Both search the current sieve for the remaining
+factors up to the square root of the limit.
 
-Tags are `algorithm=base,faithful=yes,bits=8`.
+For a factor p below 64, the marking pattern repeats every p bytes.
+The code builds one period from multiples of p, doubles it until there
+are 64 periods, and applies it 64 bytes at a time with a bitwise OR.
+The pattern includes p, so the code restores its bit before searching
+for the next factor. No composite patterns or prime lists are stored
+between passes.
+
+For larger factors, marking starts at p squared. The code splits the
+multiples into eight sequences, one per bit position. Within each sequence
+the mask stays constant and the byte index advances by p. The odd sieve
+reports `other` because it groups marks and visits multiples out of order.
+The wheel reports `wheel` because it excludes multiples of 2, 3 and 5
+using a 30-number cycle.
+
+Both report `faithful=yes,bits=1`. Each timed pass returns the complete
+sieve. Each timer stops after the first pass reaching five seconds. Only
+then does the program count the primes through the inclusive limit,
+ignoring padding in the final byte. A count other than 78,498 causes a
+nonzero exit. The default invocation runs both variants sequentially.
 
 ## Run instructions
 
@@ -31,6 +45,7 @@ docker build -t primeblood .
 docker run --rm primeblood
 ```
 
+To time just one variant, append `--odd` or `--wheel` to the run command.
 From the repository root, the standard runner is
 
 ```sh
@@ -40,9 +55,9 @@ make DIRECTORY=PrimeBlood/solution_1
 The Ubuntu 24.04 build uses distribution Clang and the glibc required by
 [Blood's Linux releases](https://github.com/anomalyco/blood/tree/v0.0.26#get-started).
 For a cold build, allow 16 GiB of RAM for Docker. The compiler alone
-reported peak resident memory of 10.9 GiB on arm64 and 11.4 GiB on
-amd64 under Rosetta. An 8 GiB builder ran out of memory. Docker caches
-the toolchain separately from changes to the sieve.
+used about 11 GiB on arm64 and on amd64 under Rosetta. An 8 GiB builder
+ran out of memory. Docker caches the toolchain separately from changes
+to the sieve.
 
 Blood is self-hosted. The Dockerfile checks the SHA-256 of the v0.0.26
 source archive and uses its [seed manifest](https://github.com/anomalyco/blood/blob/v0.0.26/.github/release/seed.json)
@@ -72,28 +87,24 @@ blood build --release -o primeblood
 ./primeblood
 ```
 
-The tests include known prime counts, odd endpoints, a prime square, block
-boundaries and an independent trial-division check of every number from
-zero through one million.
+The same options work with the native executable. The tests check
+known counts, inclusive endpoints, vector and period boundaries, prime
+squares, and both flag layouts against independent trial division for
+every integer from zero through one million.
 
 ## Output
 
-Native release build on an Apple M5 Max, macOS 27.2.1 arm64, with Blood
-v0.0.26 and Apple Clang 21.0.0. Standard output from one run was
+One Docker run on an Apple M5 Max with Linux arm64 and Clang 18
+printed these two lines on standard output.
 
 ```text
-alexziskind1_blood;46784;5.000085209;1;algorithm=base,faithful=yes,bits=8
+alexziskind1_blood_odd;109375;5.000012586;1;algorithm=other,faithful=yes,bits=1
+alexziskind1_blood_w30;186749;5.000004669;1;algorithm=wheel,faithful=yes,bits=1
 ```
 
-The Linux arm64 Docker image on the same Mac printed
+Validation goes to standard error.
 
 ```text
-alexziskind1_blood;44644;5.000049789;1;algorithm=base,faithful=yes,bits=8
-```
-
-The arm64 and amd64 Docker builds each passed all four tests. The amd64 image was checked under Rosetta.
-All runs wrote the same validation message to standard error.
-
-```text
-Primes: 78498 (valid)
+alexziskind1_blood_odd primes: 78498 (valid)
+alexziskind1_blood_w30 primes: 78498 (valid)
 ```
