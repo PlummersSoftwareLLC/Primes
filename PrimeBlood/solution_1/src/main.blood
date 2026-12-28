@@ -1,0 +1,151 @@
+namespace primes
+
+priv struct Sieve {
+    limit: u64,
+    composite: Vec<u8>,
+}
+
+priv fn Sieve.new(limit: u64) -> Sieve {
+    // Index i represents odd number 2*i+1, including 1 (not prime).
+    let size = limit / 2 + limit % 2
+    let composite = Vec.filled<u8>(size, 0)
+    if size > 0 { composite[0] = 1 }
+    Sieve { limit, composite }
+}
+
+priv fn Sieve.run(mut sieve: Sieve) {
+    // Revisit the factors for each block so the writes stay close together.
+    let block_size: u64 = 64 * 1024
+    let size = sieve.composite.len()
+    let start: u64 = 0
+    while start < size {
+        let end = std.num.min(start + block_size, size)
+        let factor: u64 = 3
+        while factor * factor / 2 < end {
+            if sieve.composite[factor / 2] == 0 {
+                let index = factor * factor / 2
+                if index < start {
+                    // Round up to the first odd multiple in this block.
+                    index += ((start - index + factor - 1) / factor) * factor
+                }
+                // An index step of factor advances by 2 * factor in number space.
+                // Mark eight separate multiples, then finish the short tail.
+                while index + 7 * factor < end {
+                    sieve.composite[index] = 1
+                    sieve.composite[index + factor] = 1
+                    sieve.composite[index + 2 * factor] = 1
+                    sieve.composite[index + 3 * factor] = 1
+                    sieve.composite[index + 4 * factor] = 1
+                    sieve.composite[index + 5 * factor] = 1
+                    sieve.composite[index + 6 * factor] = 1
+                    sieve.composite[index + 7 * factor] = 1
+                    index += 8 * factor
+                }
+                while index < end {
+                    sieve.composite[index] = 1
+                    index += factor
+                }
+            }
+            factor += 2
+        }
+        start = end
+    }
+}
+
+priv fn Sieve.count(sieve: Sieve) -> u64 {
+    let count: u64 = if sieve.limit >= 2 { 1 } else { 0 }
+    for i in 1..sieve.composite.len() {
+        if sieve.composite[i] == 0 { count += 1 }
+    }
+    count
+}
+
+priv fn calculate(limit: u64) -> Sieve {
+    let sieve = Sieve.new(limit)
+    sieve.run()
+    sieve
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let start = std.time.Timer.start()
+        let passes: u64 = 0
+        let (last, elapsed) = loop {
+            let sieve = calculate(1000000)
+            passes += 1
+            let ns = start.elapsed_ns()
+            if ns >= 5000000000 { break (sieve, ns) }
+        }
+        let count = last.count()
+        if count != 78498 {
+            std.sys.Stdio.eprintln("Invalid sieve: $count primes")
+            return 1
+        }
+        let seconds = elapsed / 1000000000
+        let fraction = elapsed % 1000000000
+        // Left-pad the nanosecond fraction to nine decimal digits.
+        let digits = "${1000000000 + fraction}"
+        let decimal = digits[1..10]
+        std.sys.Stdio.eprintln("Primes: $count (valid)")
+        std.sys.Stdio.write_out("alexziskind1_blood;$passes;$seconds.$decimal;1;algorithm=base,faithful=yes,bits=8\n")?
+        0
+    }
+}
+
+test "known prime counts" {
+    assert calculate(0).count() == 0
+    assert calculate(1).count() == 0
+    assert calculate(2).count() == 1
+    assert calculate(3).count() == 2
+    assert calculate(9).count() == 4
+    assert calculate(10).count() == 4
+    assert calculate(100).count() == 25
+    assert calculate(1000).count() == 168
+    assert calculate(1000000).count() == 78498
+}
+
+priv fn Sieve.is_prime(sieve: Sieve, n: u64) -> bool {
+    if n > sieve.limit || n < 2 { return false }
+    if n == 2 { return true }
+    if n % 2 == 0 { return false }
+    sieve.composite[n / 2] == 0
+}
+
+test "individual flags and inclusive odd endpoint" {
+    let sieve = calculate(49)
+    let expected: Vec<u64> = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47]
+    for n in 0..=49 {
+        assert sieve.is_prime(n) == expected.contains(n)
+    }
+    assert !sieve.is_prime(53)
+    assert calculate(53).is_prime(53)
+    assert calculate(1).composite[0] == 1
+}
+
+priv fn prime_by_division(n: u64) -> bool {
+    if n < 2 { return false }
+    if n % 2 == 0 { return n == 2 }
+    let divisor: u64 = 3
+    while divisor * divisor <= n {
+        if n % divisor == 0 { return false }
+        divisor += 2
+    }
+    true
+}
+
+test "all flags agree with trial division across blocks and the final partial block" {
+    let sieve = calculate(1000000)
+    assert sieve.composite.len() == 500000
+    for n in 0..=sieve.limit {
+        assert sieve.is_prime(n) == prime_by_division(n)
+    }
+}
+
+test "odd limits at a block boundary and at a prime square" {
+    for limit in [131071u64, 131073, 131075, 134687, 134689] {
+        let sieve = calculate(limit)
+        assert sieve.composite.len() == limit / 2 + 1
+        assert sieve.is_prime(limit) == prime_by_division(limit)
+        assert !sieve.is_prime(limit + 2)
+    }
+}
