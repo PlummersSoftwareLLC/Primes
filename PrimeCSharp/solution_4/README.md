@@ -45,9 +45,8 @@ How the marking works:
 - The next factor is found by testing the bits in order, up to the square root.
 - Marking starts at `factor * factor`. Which loop does it depends on the factor:
   - **up to 95:** the pattern of multiples repeats every `factor` vectors and is OR-ed in, one vector per store. The
-    patterns are built once, when the program starts, for every odd number from 3 to 95, prime or not. The sieve
-    still finds each factor itself; the factor only picks its pattern. A pattern is built by marking 64 multiples and
-    copying the rest. The vectors are the widest the hardware accelerates: 512-bit with AVX-512, 256-bit with AVX2,
+    pattern is built when the sieve finds the factor, in every pass, by marking 64 multiples and copying the rest;
+    nothing is kept between passes. The vectors are the widest the hardware accelerates: 512-bit with AVX-512, 256-bit with AVX2,
     128-bit on arm64. With no vectors at all these factors use the word loop.
   - **up to 129:** the same with 64-bit words. Each word is read once, gets its bits, and is written once.
   - **above that:** the "extreme" loop, single-bit ORs with fixed masks and offsets, sixteen per round.
@@ -59,9 +58,9 @@ How the marking works:
   above the limit, which are never read as numbers.
 - The 512-bit loop was 10 to 15% faster than the 256-bit one for both entries on the machine below.
 
-No `unsafe` and no pointers in these two entries. The 512-bit and "extreme" loops use `Unsafe.Add` behind one range
-check per run, and the class is `[SkipLocalsInit]`: its stack buffers are written before they are read. Little-endian
-only, and I only ran them on x64.
+No `unsafe` and no pointers in these two entries. The 512-bit, word and "extreme" loops use `Unsafe.Add` behind one
+range check per run, and the class is `[SkipLocalsInit]`: its stack buffers are written before they are read.
+Little-endian only, and I only ran them on x64.
 
 To build and run without Docker:
 

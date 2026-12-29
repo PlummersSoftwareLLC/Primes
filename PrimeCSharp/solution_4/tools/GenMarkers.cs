@@ -1,6 +1,8 @@
 // Writes Markers.Generated.cs, the word loops and the "extreme" loops of the sieve.
 //
-//   dotnet run --file tools/GenMarkers.cs -- <output file> [denseMax] [safe]
+//   dotnet run --file tools/GenMarkers.cs -- <output file> [denseMax] [safe] [classic]
+//
+// "safe" and "classic" are explained where they are read, below.
 //
 // Bit i of the sieve is the odd number 2i+1, so the multiples of p are the bits
 // h, h+p, h+2p, ... with h = p/2.
