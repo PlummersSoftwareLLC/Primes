@@ -5,7 +5,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
-# Build PrimeCPP_array.cpp and run the binary with no arguments.
+# Use the same performance mode as the container benchmark.
 SRC="PrimeCPP_array.cpp"
 BIN="primes_array"
 
@@ -21,7 +21,7 @@ echo "Compiling $SRC -> $BIN"
 
 echo "Running $BIN"
 set +e
-"./$BIN"
+"./$BIN" --performance "$@"
 status=$?
 set -e
 if [[ $status -ne 0 ]]; then

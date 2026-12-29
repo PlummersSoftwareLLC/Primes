@@ -5,7 +5,7 @@ RUN apt-get update -qq \
  && apt-get install -y bash clang lld
 
 WORKDIR /opt/app
-COPY *.cpp .
+COPY *.cpp *.h ./
 
 # Build with the same flags as run.sh to enable vectorization
 # across Mac and Linux. On ARM64, use -mcpu=native instead of -march/-mtune.

@@ -25,6 +25,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include "performance_cores.h"
 
 using namespace std;
 using namespace std::chrono;
@@ -330,6 +331,7 @@ int main(int argc, char **argv)
     auto cThreadsRequested = 0;
     auto cSecondsRequested = 0;
     auto bPrintPrimes      = false;
+    auto bPerformance      = false;
     auto bOneshot          = false;
     auto bQuiet            = false;
 
@@ -339,8 +341,20 @@ int main(int argc, char **argv)
     {
         if (*i == "-h" || *i == "--help")
         {
-            cout << "Syntax: " << argv[0] << " [-t,--threads threads] [-s,--seconds seconds] [-l,--limit limit] [-1,--oneshot] [-q,--quiet] [-h] " << endl;
+            cout << "Usage: " << argv[0] << " [options]\n"
+                 << "  -P, --performance    Use one worker per fastest physical core\n"
+                 << "  -t, --threads N      Use N workers, overriding --performance\n"
+                 << "  -s, --seconds N      Run for N seconds (default 5)\n"
+                 << "  -l, --limit N        Sieve through N (default 1000000)\n"
+                 << "  -1, --oneshot        Time a single pass\n"
+                 << "  -p, --print          Print primes\n"
+                 << "  -q, --quiet          Print only passes and average time\n"
+                 << "  -h, --help           Show this help\n";
             return 0;
+        }
+        else if (*i == "-P" || *i == "--performance")
+        {
+            bPerformance = true;
         }
         else if (*i == "-t" || *i == "--threads")
         {
@@ -394,7 +408,15 @@ int main(int argc, char **argv)
 
     auto cPasses      = 0;
     auto cSeconds     = (cSecondsRequested ? cSecondsRequested : 5);
-    auto cThreads     = (cThreadsRequested ? cThreadsRequested : thread::hardware_concurrency());
+    unsigned cThreads = cThreadsRequested ? cThreadsRequested : max(1u, thread::hardware_concurrency());
+    std::vector<performance::Target> targets;
+    if (bPerformance && !cThreadsRequested)
+    {
+        targets = performance::targets();
+        cThreads = targets.empty() ? 1u : static_cast<unsigned>(targets.size());
+        if (targets.empty() && !bQuiet)
+            cerr << "Could not determine physical cores. Using one worker.\n";
+    }
     auto llUpperLimit = (ullLimitRequested ? ullLimitRequested : DEFAULT_UPPER_LIMIT);
 
     if (!bQuiet)
@@ -422,10 +444,14 @@ int main(int argc, char **argv)
         std::vector<std::thread> threads(cThreads);
         std::vector<uint64_t> l_passes(cThreads);
         std::atomic<bool> keepRunning { true };
+        std::atomic<bool> placementFailed { false };
         for (unsigned int i = 0; i < cThreads; i++)
         {
-            threads[i] = std::thread([i, &l_passes, &keepRunning](size_t llUpperLimit)
+            threads[i] = std::thread([i, &l_passes, &keepRunning, &targets, &placementFailed](size_t llUpperLimit)
             {
+                if (!targets.empty() && !performance::apply(targets[i]))
+                    placementFailed.store(true, std::memory_order_relaxed);
+
                 // Give each worker a private allocator. Every pass creates
                 // a new zero-filled vector, destroys it, then returns the
                 // space to the allocator before the next pass.
@@ -443,13 +469,15 @@ int main(int argc, char **argv)
         }
         std::this_thread::sleep_until(tStart + seconds(cSeconds));
         keepRunning.store(false, std::memory_order_relaxed);
-        for (auto i = 0; i < cThreads; i++)
+        for (unsigned int i = 0; i < cThreads; i++)
         {
             threads[i].join();
             cPasses += l_passes[i];
         }
         auto tEnd = steady_clock::now() - tStart;
         duration = duration_cast<microseconds>(tEnd).count()/1000000.0;
+        if (!bQuiet && placementFailed.load(std::memory_order_relaxed))
+            cerr << "Could not apply performance scheduling to every worker.\n";
     }
 
     if (bOneshot)
