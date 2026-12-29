@@ -1,714 +1,203 @@
 // ---------------------------------------------------------------------------
 // PrimeCPP.cpp : Davepl's updated version of Dave's Garage Prime Sieve
-//                solution_2, but with optimized mark multiples on ARM
+//                solution_2 with block masks and sparse byte marking
 //                Contest-compliant version (discovers all primes algorithmically)
 //                Developed w/ assistance of ChatGPT-5 on Aug-31-2025
 // ---------------------------------------------------------------------------
 
-#include <chrono>
-#include <ctime>
-#include <iostream>
-#include <sstream>
-#include <bitset>
-#include <map>
-#include <unordered_map>
-#include <stdexcept>
-#include <cstring>
-#include <cmath>
-#include <vector>
-#include <thread>
-#include <memory>
-#include <cstdlib>
+#include <algorithm>
 #include <atomic>
-
-#if defined(_WIN32)
-#  include <malloc.h>
-#endif
-
-#if defined(__aarch64__) || defined(_M_ARM64)
-#  include <arm_neon.h>
-#  define PRIMECPP_VECTOR_NEON 1
-#elif defined(__AVX512F__)
-#  include <immintrin.h>
-#  define PRIMECPP_VECTOR_AVX512 1
-#  define PRIMECPP_VECTOR_AVX2 1
-#  define PRIMECPP_VECTOR_SSE2 1
-#elif defined(__AVX2__)
-#  include <immintrin.h>
-#  define PRIMECPP_VECTOR_AVX2 1
-#  define PRIMECPP_VECTOR_SSE2 1
-#elif defined(__SSE2__) || defined(_M_X64) || defined(_M_IX86)
-#  include <emmintrin.h>
-#  define PRIMECPP_VECTOR_SSE2 1
-#endif
-
-// No platform-specific headers; keep this file portable
-
-// Threshold in bit-domain step (factor) at/above which we prefer the patterned scalar marking loop.
-// Tune by defining -DBITSTEP_WORDWISE_THRESHOLD=<value> at compile time.  I tested all values and
-// this was the best result on ARM M2 Mac
-
-#ifndef BITSTEP_WORDWISE_THRESHOLD
-   #define BITSTEP_WORDWISE_THRESHOLD 64
-#endif
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <memory_resource>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
 
 using namespace std;
 using namespace std::chrono;
 
 const uint64_t DEFAULT_UPPER_LIMIT = 1'000'000LLU;
 
-#ifndef USE_BRANCH_HINTS
-#define USE_BRANCH_HINTS 1
-#endif
-#ifndef USE_ALWAYS_INLINE
-#define USE_ALWAYS_INLINE 1
-#endif
-#if USE_BRANCH_HINTS && (defined(__GNUC__) || defined(__clang__))
-#  define LIKELY(x)   (__builtin_expect(!!(x), 1))
-#  define UNLIKELY(x) (__builtin_expect(!!(x), 0))
-#else
-#  define LIKELY(x)   (x)
-#  define UNLIKELY(x) (x)
-#endif
-
-
-#if USE_ALWAYS_INLINE && (defined(__GNUC__) || defined(__clang__))
-#  define ATTR_ALWAYS_INLINE __attribute__((always_inline))
-#else
-#  define ATTR_ALWAYS_INLINE
-#endif
-
-#if defined(__GNUC__) || defined(__clang__)
-#  define PRIMECPP_RESTRICT __restrict__
-#  define PRIMECPP_ASSUME_ALIGNED(ptr, alignment) static_cast<decltype(ptr)>(__builtin_assume_aligned((ptr), (alignment)))
-#else
-#  define PRIMECPP_RESTRICT
-#  define PRIMECPP_ASSUME_ALIGNED(ptr, alignment) (ptr)
+// Below this step, use a repeating mask. Larger factors touch too few bits
+// in each block to justify loading and storing the whole block.
+#ifndef BITSTEP_WORDWISE_THRESHOLD
+#define BITSTEP_WORDWISE_THRESHOLD 128
 #endif
 
 class BitArray
 {
-    uint8_t *array;
-    size_t logicalSize;
-    size_t byteSize;
-    enum class AllocationKind
+    static constexpr size_t blockBytes = 64;
+    static constexpr size_t blockBits = blockBytes * 8;
+
+    // Bit b represents 2*b + 1. A set bit means composite. Round storage
+    // up to whole blocks, but count and report only through logicalSize.
+    const size_t logicalSize;
+    std::pmr::vector<uint8_t> array;
+
+    // Keep every small factor within the first block, including when
+    // the threshold is overridden at build time.
+    static constexpr size_t cutoff = std::clamp<size_t>(BITSTEP_WORDWISE_THRESHOLD, 3, 2 * blockBits);
+    static constexpr size_t groupSize = 5;
+
+    struct Factor
     {
-        NewArray,
-        PosixAligned,
-        WinAligned
+        size_t step;
+        size_t nextBit;
     };
-    AllocationKind allocationKind { AllocationKind::NewArray };
 
-    static constexpr size_t arraySize(size_t size)
+    static size_t markUntil(uint8_t* data, size_t bit, size_t end, size_t step)
     {
-        return (size >> 3) + ((size & 7) > 0);
+        for (; bit < end; bit += step)
+            data[bit >> 3] |= uint8_t(1u << (bit & 7));
+        return bit;
     }
 
-    static constexpr size_t index(size_t n)
+    template <size_t N>
+    void markGroup(const Factor* factors)
     {
-        return (n >> 3);
-    }
+        // Start the common sweep at the first block boundary at or beyond
+        // the largest square. Finish each factor's prefix separately.
+        uint8_t* const data = array.data();
+        const size_t length = array.size();
+        const size_t last = factors[N - 1].step;
+        const size_t firstBlock = (last * last / 2 + blockBits - 1) / blockBits;
+        const size_t firstBit = firstBlock * blockBits;
+        alignas(64) uint8_t masks[N][cutoff + blockBytes]{};
+        size_t phase[N]{};
+        size_t advance[N];
 
-public:
-    explicit BitArray(size_t size) : logicalSize(size)
-    {
-        auto arrBits = (size + 1) / 2; // Only store bits for odd numbers
-        byteSize = arraySize(arrBits);
-        // Align to 64 bytes to help wide loads/stores
-#if defined(_WIN32)
-        void* ptr = _aligned_malloc(byteSize, 64);
-        if (ptr != nullptr)
+        for (size_t k = 0; k < N; ++k)
         {
-            array = static_cast<uint8_t*>(ptr);
-            allocationKind = AllocationKind::WinAligned;
-        }
-        else
-        {
-            array = new uint8_t[byteSize];
-            allocationKind = AllocationKind::NewArray;
-        }
-#else
-        void* ptr = nullptr;
-        if (posix_memalign(&ptr, 64, byteSize) == 0 && ptr != nullptr)
-        {
-            array = reinterpret_cast<uint8_t*>(ptr);
-            allocationKind = AllocationKind::PosixAligned;
-        }
-        else
-        {
-            array = new uint8_t[byteSize];
-            allocationKind = AllocationKind::NewArray;
-        }
-#endif
-        std::memset(array, 0x00, byteSize);
-    }
+            const size_t step = factors[k].step;
+            const size_t next = markUntil(data, factors[k].nextBit, firstBit, step);
 
-    ~BitArray()
-    {
-        switch (allocationKind)
+            // A period of 'step' bytes has eight hits spaced 'step' bits
+            // apart. Extend it by one block so a read can cross the end
+            // of the period without wrapping in the inner loop.
+            for (size_t bit = next - firstBit; bit < (step + blockBytes) * 8; bit += step)
+                masks[k][bit >> 3] |= uint8_t(1u << (bit & 7));
+            advance[k] = blockBytes % step;
+        }
+
+        for (size_t i = firstBlock * blockBytes; i < length; i += blockBytes)
         {
-            case AllocationKind::PosixAligned:
-                std::free(array);
-                break;
-#if defined(_WIN32)
-            case AllocationKind::WinAligned:
-                _aligned_free(array);
-                break;
-#endif
-            default:
-                delete[] array;
-                break;
+            uint8_t bytes[blockBytes];
+            std::memcpy(bytes, data + i, blockBytes);
+            for (size_t k = 0; k < N; ++k)
+            {
+                const auto* row = masks[k] + phase[k];
+                for (size_t j = 0; j < blockBytes; ++j)
+                    bytes[j] |= row[j];
+                phase[k] += advance[k];
+                if (phase[k] >= factors[k].step)
+                    phase[k] -= factors[k].step;
+            }
+
+            std::memcpy(data + i, bytes, blockBytes);
         }
     }
 
-    constexpr bool get(size_t n) const ATTR_ALWAYS_INLINE
+    // Mark the first block immediately, so the next odd candidate is
+    // always tested against all earlier primes. Only later blocks wait
+    // for a group, which saves repeated loads and stores of the sieve.
+    void markSmallFactors(size_t root)
     {
-        if (n % 2 == 0)
-            return false; // Even numbers > 2 are not prime
-        n = n / 2; // Map the actual number to the index in the array
-        return !(array[index(n)] & (uint8_t(1) << (n % 8)));
+        Factor factors[groupSize];
+        size_t count = 0;
+        for (size_t f = 3; f <= root && f < cutoff; f += 2)
+        {
+            if (!get(f))
+                continue;
+            const size_t next = markUntil(array.data(), f * f / 2, blockBits, f);
+            factors[count++] = {f, next};
+            if (count == groupSize)
+            {
+                markGroup<groupSize>(factors);
+                count = 0;
+            }
+        }
+        for (size_t k = 0; k < count; ++k)
+            markGroup<1>(factors + k);
     }
 
-    void set(size_t n) ATTR_ALWAYS_INLINE
+    static void markSparse(uint8_t* data, size_t length, size_t factor)
     {
-        n = n / 2; // Map the actual number to the index in the array
-        array[index(n)] |= (uint8_t(1) << (n % 8));
-    }
-
-    constexpr size_t size() const ATTR_ALWAYS_INLINE
-    {
-        return logicalSize;
-    }
-
-    // Fast get when n is known odd and already in bit-domain index (bi)
-    inline bool getOddByBitIndex(size_t bi) const ATTR_ALWAYS_INLINE
-    {
-        return (array[bi >> 3] & (uint8_t(1) << (bi & 7))) == 0;
-    }
-
-    // Find next zero bit (prime) at or after startBi, up to and including maxBi; returns maxBi+1 if none
-    size_t find_next_prime_bit(size_t startBi, size_t maxBi) const ATTR_ALWAYS_INLINE
-    {
-        if (startBi > maxBi)
-            return maxBi + 1;
-
-        const uint64_t* words = reinterpret_cast<const uint64_t*>(array);
-        size_t wordIdx = startBi >> 6; // /64
-        size_t bitOff = startBi & 63;
-        const size_t lastWord = maxBi >> 6;
-
-        uint64_t inv;
-        if (wordIdx <= lastWord)
+        // A jump of 2 * factor advances 'factor' bits in the odd-only
+        // array. After eight hits the same masks recur 'factor' bytes later.
+        const size_t start = factor * factor / 2;
+        size_t offsets[8];
+        uint8_t masks[8];
+        for (size_t j = 0; j < 8; ++j)
         {
-            // Check for zero bits in the current word
-            uint64_t w = words[wordIdx];
-            inv = ~w;
-            if (bitOff)
-                inv &= ~((1ULL << bitOff) - 1ULL);
-
-            // Find the next word with a zero bit
-            while (inv == 0ULL)
-            {
-                if (++wordIdx > lastWord)
-                    return maxBi + 1;
-                inv = ~words[wordIdx];
-            }
-            // Find the first zero bit in the current word
-            unsigned tz = __builtin_ctzll(inv);
-
-            size_t bi = (wordIdx << 6) + tz;
-
-            // Check if the found bit index is within the allowed range
-            if (bi <= maxBi)
-                return bi;
-        }
-        return maxBi + 1;
-    }
-
-    // mark_multiples
-    //
-    // Efficiently marks bits starting at 'start' (number domain) and with step equal to 'factor' in the
-    // bit domain (because only odd numbers are stored, successive odd multiples are factor*2 apart in the
-    // number domain, which is +factor in the bit domain). This operates word-wise to reduce per-bit work.
-
-private:
-    template <bool Overwrite>
-    static inline void apply_byte(uint8_t* ptr, size_t offset, uint8_t mask) ATTR_ALWAYS_INLINE
-    {
-        if (Overwrite)
-            ptr[offset] = mask;
-        else
-            ptr[offset] |= mask;
-    }
-
-    template <bool Overwrite>
-    static inline void apply_word(uint64_t* PRIMECPP_RESTRICT words, size_t wordIndex, uint64_t mask) ATTR_ALWAYS_INLINE
-    {
-        if (Overwrite)
-            words[wordIndex] = mask;
-        else
-            words[wordIndex] |= mask;
-    }
-
-    template <bool Overwrite>
-    void mark_multiples_impl(uint64_t start, uint64_t factor)
-    {
-        const uint64_t bitCount = (logicalSize + 1) / 2; // number of bits stored
-        uint64_t b = start / 2;           // starting bit index
-        const uint64_t bitStep = factor;  // step in bit domain
-        if (bitStep == 0 || b >= bitCount)
-            return;
-
-        // For larger steps, one byte-level mark per hit is cheaper than sweeping every 64-bit word.
-        if (UNLIKELY((!Overwrite && bitStep >= BITSTEP_WORDWISE_THRESHOLD) || bitStep >= 64))
-        {
-            uint64_t bi = b;
-            const uint64_t step8 = bitStep * 8;
-            uint8_t masks[8];
-            size_t offsets[8];
-            const uint64_t baseByte = bi >> 3;
-
-            for (uint32_t i = 0; i < 8; ++i)
-            {
-                const uint64_t markBi = bi + bitStep * i;
-                masks[i] = static_cast<uint8_t>(1u << (markBi & 7));
-                offsets[i] = static_cast<size_t>((markBi >> 3) - baseByte);
-            }
-
-            uint8_t* ptr = array + baseByte;
-            const uint64_t groupEnd = (bitCount > bitStep * 7) ? (bitCount - bitStep * 7) : 0;
-
-            if (bi < groupEnd)
-            {
-                const uint64_t groups = ((groupEnd - 1 - bi) / step8) + 1;
-                for (uint64_t groupsLeft = groups; groupsLeft > 1; --groupsLeft)
-                {
-                    apply_byte<Overwrite>(ptr, offsets[0], masks[0]);
-                    apply_byte<Overwrite>(ptr, offsets[1], masks[1]);
-                    apply_byte<Overwrite>(ptr, offsets[2], masks[2]);
-                    apply_byte<Overwrite>(ptr, offsets[3], masks[3]);
-                    apply_byte<Overwrite>(ptr, offsets[4], masks[4]);
-                    apply_byte<Overwrite>(ptr, offsets[5], masks[5]);
-                    apply_byte<Overwrite>(ptr, offsets[6], masks[6]);
-                    apply_byte<Overwrite>(ptr, offsets[7], masks[7]);
-                    ptr += bitStep;
-                }
-
-                apply_byte<Overwrite>(ptr, offsets[0], masks[0]);
-                apply_byte<Overwrite>(ptr, offsets[1], masks[1]);
-                apply_byte<Overwrite>(ptr, offsets[2], masks[2]);
-                apply_byte<Overwrite>(ptr, offsets[3], masks[3]);
-                apply_byte<Overwrite>(ptr, offsets[4], masks[4]);
-                apply_byte<Overwrite>(ptr, offsets[5], masks[5]);
-                apply_byte<Overwrite>(ptr, offsets[6], masks[6]);
-                apply_byte<Overwrite>(ptr, offsets[7], masks[7]);
-                bi += groups * step8;
-            }
-
-            while (bi < bitCount)
-            {
-                apply_byte<Overwrite>(array, bi >> 3, static_cast<uint8_t>(1) << (bi & 7));
-                bi += bitStep;
-            }
-            return;
+            const size_t pos = start + j * factor;
+            offsets[j] = pos >> 3;
+            masks[j] = uint8_t(1u << (pos & 7));
         }
 
-        // Byte and word geometry
-        const size_t totalBytes = byteSize;
-        const size_t fullWordCount = totalBytes / sizeof(uint64_t); // number of complete 64-bit words
-        const size_t tailBytes = totalBytes - fullWordCount * sizeof(uint64_t);
+        // The eighth hit is the furthest. Check it once per group, then
+        // handle any remaining hits individually.
+        size_t base = 0;
+        for (; base + offsets[7] < length; base += factor)
+            for (size_t j = 0; j < 8; ++j)
+                data[base + offsets[j]] |= masks[j];
 
-        // Process full 64-bit words starting from the word containing the first bit
-        size_t wordIndex = b / 64;
-        const uint32_t startPosAbs = static_cast<uint32_t>(b % 64); // first position to mark within start word
-        const uint64_t delta = 64 % bitStep;          // (pos + 64) % bitStep
-        const uint32_t advance = static_cast<uint32_t>(delta == 0 ? 0 : (bitStep - delta));
-        uint32_t firstMod = static_cast<uint32_t>(startPosAbs % bitStep); // first position modulo bitStep within the word
-
-        uint64_t stepMasks[64];
-        for (uint64_t first = 0; first < bitStep && first < 64; ++first)
-        {
-            uint64_t m = 0ULL;
-            uint64_t pos = first;
-            while (pos + bitStep * 3 < 64) {
-                m |= (1ULL << pos);
-                pos += bitStep;
-                m |= (1ULL << pos);
-                pos += bitStep;
-                m |= (1ULL << pos);
-                pos += bitStep;
-                m |= (1ULL << pos);
-                pos += bitStep;
-            }
-            while (pos < 64) {
-                m |= (1ULL << pos);
-                pos += bitStep;
-            }
-            stepMasks[first] = m;
-        }
-
-        // Optimized word processing with bulk updates
-        uint64_t* PRIMECPP_RESTRICT words = PRIMECPP_ASSUME_ALIGNED(reinterpret_cast<uint64_t*>(array), 64);
-
-        // Handle partial starting word (if start bit not aligned to word boundary)
-        if (startPosAbs && wordIndex < fullWordCount)
-        {
-            uint64_t mask = stepMasks[firstMod];
-            mask &= ~((1ULL << startPosAbs) - 1ULL);
-            apply_word<Overwrite>(words, wordIndex, mask);
-            ++wordIndex;
-            if (advance)
-            {
-                firstMod += advance;
-                if (firstMod >= bitStep)
-                    firstMod -= bitStep;
-            }
-        }
-
-        // Precompute mask cycle for successive words; pattern repeats after bitStep words
-        alignas(64) uint64_t cycleMasks[64];
-        alignas(64) uint64_t blockMasks[64];
-        uint32_t cycleLen = 0;
-        uint32_t blockLen = 0;
-        if (wordIndex < fullWordCount)
-        {
-            uint32_t mod = firstMod;
-            const uint32_t cycleLimit = (advance == 0) ? 1u : static_cast<uint32_t>(bitStep);
-            do
-            {
-                cycleMasks[cycleLen++] = stepMasks[mod];
-                if (advance == 0)
-                    break;
-                mod += advance;
-                if (mod >= bitStep)
-                    mod -= bitStep;
-            }
-            while (mod != firstMod && cycleLen < cycleLimit);
-
-            do
-            {
-                for (uint32_t i = 0; i < cycleLen && blockLen < 64; ++i)
-                    blockMasks[blockLen++] = cycleMasks[i];
-            }
-            while (blockLen + cycleLen <= 64);
-        }
-
-        if (blockLen > 0)
-        {
-#if defined(PRIMECPP_VECTOR_AVX512)
-            while (wordIndex + blockLen <= fullWordCount)
-            {
-                size_t idx = 0;
-                while (idx + 8 <= blockLen)
-                {
-                    const __m512i masks = _mm512_set_epi64(
-                        static_cast<long long>(blockMasks[idx + 7]),
-                        static_cast<long long>(blockMasks[idx + 6]),
-                        static_cast<long long>(blockMasks[idx + 5]),
-                        static_cast<long long>(blockMasks[idx + 4]),
-                        static_cast<long long>(blockMasks[idx + 3]),
-                        static_cast<long long>(blockMasks[idx + 2]),
-                        static_cast<long long>(blockMasks[idx + 1]),
-                        static_cast<long long>(blockMasks[idx + 0]));
-                    if (Overwrite)
-                    {
-                        _mm512_storeu_si512(reinterpret_cast<void*>(words + wordIndex + idx), masks);
-                    }
-                    else
-                    {
-                        __m512i existing = _mm512_loadu_si512(reinterpret_cast<const void*>(words + wordIndex + idx));
-                        existing = _mm512_or_si512(existing, masks);
-                        _mm512_storeu_si512(reinterpret_cast<void*>(words + wordIndex + idx), existing);
-                    }
-                    idx += 8;
-                }
-                while (idx + 4 <= blockLen)
-                {
-                    const __m256i masks = _mm256_set_epi64x(
-                        static_cast<long long>(blockMasks[idx + 3]),
-                        static_cast<long long>(blockMasks[idx + 2]),
-                        static_cast<long long>(blockMasks[idx + 1]),
-                        static_cast<long long>(blockMasks[idx + 0]));
-                    if (Overwrite)
-                    {
-                        _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(words + wordIndex + idx), masks);
-                    }
-                    else
-                    {
-                        __m256i existing = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(words + wordIndex + idx));
-                        existing = _mm256_or_si256(existing, masks);
-                        _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(words + wordIndex + idx), existing);
-                    }
-                    idx += 4;
-                }
-                while (idx + 2 <= blockLen)
-                {
-                    const __m128i masks = _mm_set_epi64x(
-                        static_cast<long long>(blockMasks[idx + 1]),
-                        static_cast<long long>(blockMasks[idx + 0]));
-                    if (Overwrite)
-                    {
-                        _mm_storeu_si128(reinterpret_cast<__m128i_u*>(words + wordIndex + idx), masks);
-                    }
-                    else
-                    {
-                        __m128i existing = _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(words + wordIndex + idx));
-                        existing = _mm_or_si128(existing, masks);
-                        _mm_storeu_si128(reinterpret_cast<__m128i_u*>(words + wordIndex + idx), existing);
-                    }
-                    idx += 2;
-                }
-                while (idx < blockLen)
-                {
-                    apply_word<Overwrite>(words, wordIndex + idx, blockMasks[idx]);
-                    ++idx;
-                }
-                wordIndex += blockLen;
-            }
-#elif defined(PRIMECPP_VECTOR_AVX2)
-            while (wordIndex + blockLen <= fullWordCount)
-            {
-                size_t idx = 0;
-                while (idx + 4 <= blockLen)
-                {
-                    const __m256i masks = _mm256_set_epi64x(
-                        static_cast<long long>(blockMasks[idx + 3]),
-                        static_cast<long long>(blockMasks[idx + 2]),
-                        static_cast<long long>(blockMasks[idx + 1]),
-                        static_cast<long long>(blockMasks[idx + 0]));
-                    if (Overwrite)
-                    {
-                        _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(words + wordIndex + idx), masks);
-                    }
-                    else
-                    {
-                        __m256i existing = _mm256_loadu_si256(reinterpret_cast<const __m256i_u*>(words + wordIndex + idx));
-                        existing = _mm256_or_si256(existing, masks);
-                        _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(words + wordIndex + idx), existing);
-                    }
-                    idx += 4;
-                }
-                while (idx + 2 <= blockLen)
-                {
-                    const __m128i masks = _mm_set_epi64x(
-                        static_cast<long long>(blockMasks[idx + 1]),
-                        static_cast<long long>(blockMasks[idx + 0]));
-                    if (Overwrite)
-                    {
-                        _mm_storeu_si128(reinterpret_cast<__m128i_u*>(words + wordIndex + idx), masks);
-                    }
-                    else
-                    {
-                        __m128i existing = _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(words + wordIndex + idx));
-                        existing = _mm_or_si128(existing, masks);
-                        _mm_storeu_si128(reinterpret_cast<__m128i_u*>(words + wordIndex + idx), existing);
-                    }
-                    idx += 2;
-                }
-                while (idx < blockLen)
-                {
-                    apply_word<Overwrite>(words, wordIndex + idx, blockMasks[idx]);
-                    ++idx;
-                }
-                wordIndex += blockLen;
-            }
-#elif defined(PRIMECPP_VECTOR_SSE2)
-            while (wordIndex + blockLen <= fullWordCount)
-            {
-                size_t idx = 0;
-                while (idx + 2 <= blockLen)
-                {
-                    const __m128i masks = _mm_set_epi64x(
-                        static_cast<long long>(blockMasks[idx + 1]),
-                        static_cast<long long>(blockMasks[idx + 0]));
-                    if (Overwrite)
-                    {
-                        _mm_storeu_si128(reinterpret_cast<__m128i_u*>(words + wordIndex + idx), masks);
-                    }
-                    else
-                    {
-                        __m128i existing = _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(words + wordIndex + idx));
-                        existing = _mm_or_si128(existing, masks);
-                        _mm_storeu_si128(reinterpret_cast<__m128i_u*>(words + wordIndex + idx), existing);
-                    }
-                    idx += 2;
-                }
-                while (idx < blockLen)
-                {
-                    apply_word<Overwrite>(words, wordIndex + idx, blockMasks[idx]);
-                    ++idx;
-                }
-                wordIndex += blockLen;
-            }
-#elif defined(PRIMECPP_VECTOR_NEON)
-            while (wordIndex + blockLen <= fullWordCount)
-            {
-                size_t idx = 0;
-                while (idx + 2 <= blockLen)
-                {
-                    uint64x2_t masks = vdupq_n_u64(blockMasks[idx]);
-                    masks = vsetq_lane_u64(blockMasks[idx + 1], masks, 1);
-                    if (Overwrite)
-                    {
-                        vst1q_u64(words + wordIndex + idx, masks);
-                    }
-                    else
-                    {
-                        uint64x2_t existing = vld1q_u64(words + wordIndex + idx);
-                        existing = vorrq_u64(existing, masks);
-                        vst1q_u64(words + wordIndex + idx, existing);
-                    }
-                    idx += 2;
-                }
-                while (idx < blockLen)
-                {
-                    apply_word<Overwrite>(words, wordIndex + idx, blockMasks[idx]);
-                    ++idx;
-                }
-                wordIndex += blockLen;
-            }
-#else
-            while (wordIndex + blockLen <= fullWordCount)
-            {
-                for (uint32_t j = 0; j < blockLen; ++j)
-                    apply_word<Overwrite>(words, wordIndex + j, blockMasks[j]);
-                wordIndex += blockLen;
-            }
-#endif
-        }
-
-        // Handle remaining words after the last complete mask block.
-        const size_t remainingWords = fullWordCount - wordIndex;
-        for (size_t idx = 0; idx < remainingWords; ++idx)
-        {
-            apply_word<Overwrite>(words, wordIndex + idx, blockMasks[idx]);
-        }
-        wordIndex += remainingWords;
-        if (advance && remainingWords)
-        {
-            firstMod = static_cast<uint32_t>((firstMod + static_cast<uint64_t>(advance) * remainingWords) % bitStep);
-        }
-
-        // Process tail bytes (if any) with a compact scalar loop in bit domain
-        if (tailBytes > 0)
-        {
-            const uint64_t tailBitStart = static_cast<uint64_t>(fullWordCount) * 64ULL; // first bit index of tail word
-            const uint64_t lastWordBits = bitCount - tailBitStart; // number of valid bits in tail word (1..63)
-            if (lastWordBits)
-            {
-                uint32_t tailFirstAbs = 0u;
-                uint32_t tailFirstMod = 0u;
-                if (b >= tailBitStart)
-                {
-                    // We start inside the tail word
-                    tailFirstAbs = static_cast<uint32_t>(b - tailBitStart);
-                    tailFirstMod = static_cast<uint32_t>(tailFirstAbs % bitStep);
-                }
-                else
-                {
-                    // We progressed through full words; current firstMod targets the tail word
-                    tailFirstAbs = 0u; // no need to clamp below 0
-                    tailFirstMod = firstMod;
-                }
-
-                // Compute the mask for the tail word
-                uint64_t mask = stepMasks[tailFirstMod];
-                if (b >= tailBitStart && tailFirstAbs)
-                    mask &= ~((1ULL << tailFirstAbs) - 1ULL);
-
-                // Clamp to the actual number of valid bits in the final partial word
-                if (lastWordBits < 64)
-                    mask &= ((1ULL << lastWordBits) - 1ULL);
-
-                // Byte-safe OR to make the mask for the tail bytes
-                uint8_t* tailPtr = array + fullWordCount * sizeof(uint64_t);
-                uint64_t m = mask;
-
-                // Apply the mask to the tail bytes
-                for (size_t j = 0; j < tailBytes; ++j)
-                {
-                    if (Overwrite)
-                        tailPtr[j] = static_cast<uint8_t>(m & 0xFFu);
-                    else
-                        tailPtr[j] |= static_cast<uint8_t>(m & 0xFFu);
-                    m >>= 8;
-                }
-            }
-        }
+        for (size_t j = 0; j < 8 && base + offsets[j] < length; ++j)
+            data[base + offsets[j]] |= masks[j];
     }
 
 public:
-    void mark_multiples(uint64_t start, uint64_t factor)
+    static constexpr size_t byteCount(size_t limit)
     {
-        mark_multiples_impl<false>(start, factor);
+        const size_t bits = limit / 2 + (limit & 1);
+        return (bits + blockBits - 1) / blockBits * blockBytes;
     }
 
-    void mark_multiples_empty(uint64_t start, uint64_t factor)
+    BitArray(size_t limit, std::pmr::memory_resource* memory)
+        : logicalSize(limit), array(byteCount(limit), memory) {}
+
+    size_t size() const { return logicalSize; }
+
+    bool get(size_t n) const
     {
-        mark_multiples_impl<true>(start, factor);
+        return (n & 1) && !(array[n >> 4] & (1u << ((n >> 1) & 7)));
+    }
+
+    void markComposites()
+    {
+        const size_t root = size_t(std::sqrt(double(logicalSize)));
+        markSmallFactors(root);
+        constexpr size_t firstSparse = cutoff | 1;
+        for (size_t factor = firstSparse; factor <= root; factor += 2)
+            if (get(factor))
+                markSparse(array.data(), array.size(), factor);
     }
 };
 
 
-// prime_sieve
-//
-// Represents the data comprising the sieve (an array of bits representing odd numbers starting from 3)
-// and includes the code needed to eliminate non-primes from its array by calling runSieve.
-
 class prime_sieve
 {
-  private:
-
-      BitArray Bits; // Sieve data, where 0==prime, 1==not
+      BitArray Bits; // 0 means a candidate, 1 means composite
 
    public:
-
-      prime_sieve(uint64_t n) : Bits(n) // Initialize bits to zero default
-      {
-      }
-
-      ~prime_sieve()
-      {
-      }
-
-      // runSieve
-      //
-      // Scan the array for the next factor (>2) that hasn't yet been eliminated from the array, and then
-      // walk through the array crossing off every multiple of that factor.
+      explicit prime_sieve(uint64_t n, std::pmr::memory_resource* memory = std::pmr::get_default_resource())
+          : Bits(n, memory) {}
 
       void runSieve()
       {
-          const uint64_t limit = Bits.size();
-          const uint64_t q = (uint64_t) sqrt((double)limit);
-          const size_t qBi = q / 2;
-
-          // Start with the first odd prime and discover all primes algorithmically
-          uint64_t factor = 3;
-          size_t bi = factor / 2;  // 3 -> 1
-          bool isFirstMark = true;
-
-          while (factor <= q)
-          {
-              // Find the next prime by scanning for next zero bit
-              size_t nextBi = Bits.find_next_prime_bit(bi, qBi);
-              if (nextBi > qBi)
-                  break;
-              factor = (uint64_t)(nextBi * 2 + 1);
-
-              // Mark multiples starting from factor^2
-              uint64_t start = factor * factor;
-              if (isFirstMark)
-              {
-                  Bits.mark_multiples_empty(start, factor);
-                  isFirstMark = false;
-              }
-              else
-              {
-                  Bits.mark_multiples(start, factor);
-              }
-
-              bi = nextBi + 1;
-          }
+          Bits.markComposites();
       }
 
       // countPrimes
@@ -941,9 +430,16 @@ int main(int argc, char **argv)
         {
             threads[i] = std::thread([i, &l_passes, &keepRunning](size_t llUpperLimit)
             {
+                // Give each worker a private allocator. Every pass creates
+                // a new zero-filled vector, destroys it, then returns the
+                // space to the allocator before the next pass.
+                const size_t bytes = BitArray::byteCount(llUpperLimit);
+                std::unique_ptr<std::byte[]> storage(new std::byte[bytes]);
+                std::pmr::monotonic_buffer_resource memory(storage.get(), bytes);
                 uint64_t passes = 0;
                 while (keepRunning.load(std::memory_order_relaxed)) {
-                    prime_sieve(llUpperLimit).runSieve();
+                    prime_sieve(llUpperLimit, &memory).runSieve();
+                    memory.release();
                     ++passes;
                 }
                 l_passes[i] = passes;
