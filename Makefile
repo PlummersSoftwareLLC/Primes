@@ -11,7 +11,7 @@ all: benchmark
 
 .PHONY: benchmark
 benchmark: check-env
-	@REALPATH=$$(cd "$${DIRECTORY}" && pwd); \
+	@REALPATH=$$(cd "$(DIRECTORY)" && pwd); \
 	ARGS=("-d $${REALPATH}" "-f $(FORMATTER)"); \
 	[ ! -z $${OUTPUT_FILE} ] && ARGS+=( "-o $${OUTPUT_FILE}" ); \
 	[ ! -z $${UNCONFINED} ] && ARGS+=( "--unconfined" ); \
