@@ -53,6 +53,13 @@ passes divided by the reported elapsed seconds for each run.
 | Allocate from worker-local storage | 639,400 | 21.0% |
 | Combine small-factor marks in blocks | 773,502 | 46.4% |
 | Check the eighth hit to bound each group of sparse writes | 913,248 | 72.8% |
+| OR block masks directly into the sieve | 896,072 | 69.5% |
+
+The last row comes from a separate tuning session on an idle machine and is
+not comparable to the earlier rows: those runs averaged 36 threads, while
+this one medians five interleaved rounds of five seconds each. Within that
+session, ORing the mask rows straight into the sieve beat the copy through
+a stack buffer by 1.3% in a head-to-head A/B run.
 
 The 64-byte block size, five-factor groups and cutoff of 128 were tuned on
 this machine. The best settings may differ on other processors.

@@ -94,19 +94,15 @@ class BitArray
 
         for (size_t i = firstBlock * blockBytes; i < length; i += blockBytes)
         {
-            uint8_t bytes[blockBytes];
-            std::memcpy(bytes, data + i, blockBytes);
             for (size_t k = 0; k < N; ++k)
             {
                 const auto* row = masks[k] + phase[k];
                 for (size_t j = 0; j < blockBytes; ++j)
-                    bytes[j] |= row[j];
+                    data[i + j] |= row[j];
                 phase[k] += advance[k];
                 if (phase[k] >= factors[k].step)
                     phase[k] -= factors[k].step;
             }
-
-            std::memcpy(data + i, bytes, blockBytes);
         }
     }
 
