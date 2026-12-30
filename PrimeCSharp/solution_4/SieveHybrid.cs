@@ -23,6 +23,10 @@ readonly struct SieveHybridSegmentedRunner : ISieveRunner
 // RunSieve is the base algorithm: every factor marks the whole buffer before the next
 // one is searched. RunSieveSegmented does the same marking one L1-sized segment at a
 // time, which makes it a segmented sieve and "other".
+//
+// SkipLocalsInit: the stack buffers below are written before they are read, so the
+// runtime need not zero them; the segmented run's mask store alone is 64 KB.
+[SkipLocalsInit]
 public sealed class SieveHybrid : ISieve
 {
     static SieveHybrid()
@@ -32,17 +36,24 @@ public sealed class SieveHybrid : ISieve
             throw new PlatformNotSupportedException("The sieve assumes a little-endian machine.");
     }
 
-    // Factors up to this are marked with 256-bit vectors. 79 measured the same.
+    // Factors up to this are marked with vectors. 79 measured the same with 256-bit
+    // vectors; with 512-bit ones 129 measured the same as 95.
     public const int DefaultVectorDenseMax = 95;
 
     // Room for the vector masks of the segmented run, in words. A factor gets a mask
     // only while there is room left, so nothing here depends on which factors turn up.
-    const int MaskWords = 4096;
+    // 512-bit masks are twice as long, so they get twice the room.
+    static int MaskWords => Vector512.IsHardwareAccelerated ? 8192 : 4096;
+
+    // The masks of one factor are `factor` vectors of the widest accelerated size.
+    static int MaskLength(int factor) => Vector512.IsHardwareAccelerated ? 8 * factor : 4 * factor;
 
     private readonly int _sieveSize;
     private readonly int _halfLimit; // how many odd numbers: 1, 3, 5, ... up to sieveSize
     private readonly int _vectorMax; // 0 = no vectors
     private readonly byte[] _bits;
+    private readonly int _offset; // the sieve is the _length bytes of _bits from here
+    private readonly int _length;
     private bool _segmented;
 
     public SieveHybrid(int size, int vectorDenseMax = DefaultVectorDenseMax)
@@ -52,8 +63,15 @@ public sealed class SieveHybrid : ISieve
         _sieveSize = size;
         _vectorMax = Vector128.IsHardwareAccelerated ? vectorDenseMax : 0;
         _halfLimit = (int)(((long)size + 1) / 2);
-        // Rounded up to whole 256-bit vectors.
-        _bits = new byte[(int)(((long)_halfLimit + 255) >> 8 << 5)];
+        // Rounded up to whole 512-bit vectors, so the last one can be OR-ed whole. The bits above
+        // the limit are never read as numbers.
+        _length = (int)(((long)_halfLimit + 511) >> 9 << 6);
+        // An array can start at any multiple of 8 bytes, and off a cache line every 512-bit
+        // store of the marking is split over two. With 63 bytes to spare the sieve can start on
+        // a line. If the GC moves the array later, only the speed is lost.
+        _bits = new byte[_length + 63];
+        nint address = Unsafe.ByteOffset(ref Unsafe.NullRef<byte>(), ref MemoryMarshal.GetArrayDataReference(_bits));
+        _offset = (int)(-address & 63);
     }
 
     public uint SieveSize => (uint)_sieveSize;
@@ -64,7 +82,7 @@ public sealed class SieveHybrid : ISieve
 
     public SieveHybrid RunSieve()
     {
-        Span<byte> bytes = _bits;
+        Span<byte> bytes = _bits.AsSpan(_offset, _length);
         var words = MemoryMarshal.Cast<byte, ulong>(bytes);
         int limit = _halfLimit;
         if (limit < 2)
@@ -82,7 +100,7 @@ public sealed class SieveHybrid : ISieve
                 break;
 
             if (factor <= _vectorMax)
-                MarkDenseVector(bytes, words, factor, start, limit);
+                MarkDenseVector(bytes, words, factor, start, _length * 8);
             else
                 MarkScalar(bytes, words, factor, start, limit);
         }
@@ -96,7 +114,7 @@ public sealed class SieveHybrid : ISieve
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(segmentBytes, 1);
         _segmented = true;
-        Span<byte> bytes = _bits;
+        Span<byte> bytes = _bits.AsSpan(_offset, _length);
         var words = MemoryMarshal.Cast<byte, ulong>(bytes);
         int limit = _halfLimit;
         if (limit < 2)
@@ -119,37 +137,74 @@ public sealed class SieveHybrid : ISieve
         int maskUsed = 0;
         int vectorCount = 0;
 
+        // The first factors found share one pattern. Each marks only the seed, the first
+        // SeedBits bits, while the product of their periods stays within PatternBits;
+        // the first factor that would break either bound closes the group, and the seed's
+        // last `period` bits are then copied over the rest of the buffer before any other
+        // factor marks. Which factors join depends only on the order they are found in.
+        int seedEnd = (int)Math.Min(SeedBits, limit);
+        int period = 1;
+        bool grouping = true;
+
         for (long segmentStart = 0; segmentStart < limit; segmentStart += segmentBits)
         {
             int end = (int)Math.Min(segmentStart + segmentBits, limit);
+            int vectorEnd = end == limit ? _length * 8 : end; // whole vectors at the end of the buffer
 
             for (int f = 0; f < vectorCount; f++)
-                next[f] = MarkDenseVector(bytes, words, factors[f], next[f], end, maskStore.Slice(maskAt[f], 4 * factors[f]));
+                next[f] = MarkDenseVector(bytes, words, factors[f], next[f], vectorEnd, maskStore.Slice(maskAt[f], MaskLength(factors[f])));
             for (int f = vectorCount; f < found; f++)
                 next[f] = MarkScalar(bytes, words, factors[f], next[f], end);
 
             while (searching)
             {
-                while (h < end && (bytes[h >> 3] & (1 << (h & 7))) != 0)
+                // While the group is open only the seed is marked, so the search stops there.
+                int stop = grouping && seedEnd < end ? seedEnd : end;
+                while (h < stop && (bytes[h >> 3] & (1 << (h & 7))) != 0)
                     h++;
-                if (h >= end)
+                if (h >= stop)
+                {
+                    if (stop < end)
+                    {
+                        grouping = CloseGroup(words, period, seedEnd, limit);
+                        continue;
+                    }
                     break; // the search continues in the next segment
+                }
 
                 int factor = 2 * h + 1;
                 int start = 2 * h * (h + 1);
                 if (start >= limit)
                 {
                     searching = false;
+                    if (grouping)
+                        grouping = CloseGroup(words, period, seedEnd, limit);
                     break;
                 }
-                factors[found] = factor;
-                if (factor <= _vectorMax && maskUsed + 4 * factor <= maskStore.Length)
+                if (grouping)
                 {
-                    Span<ulong> masks = maskStore.Slice(maskUsed, 4 * factor);
+                    long joined = (long)period * factor;
+                    if (joined <= PatternBits && start + joined <= seedEnd)
+                    {
+                        // A member: it marks the seed only, the copy does the rest.
+                        if (factor <= _vectorMax)
+                            MarkDenseVector(bytes, words, factor, start, seedEnd);
+                        else
+                            MarkScalar(bytes, words, factor, start, seedEnd);
+                        period = (int)joined;
+                        h++;
+                        continue;
+                    }
+                    grouping = CloseGroup(words, period, seedEnd, limit);
+                }
+                factors[found] = factor;
+                if (factor <= _vectorMax && maskUsed + MaskLength(factor) <= maskStore.Length)
+                {
+                    Span<ulong> masks = maskStore.Slice(maskUsed, MaskLength(factor));
                     BuildMasks(masks, factor);
                     maskAt[vectorCount++] = maskUsed;
-                    maskUsed += 4 * factor;
-                    next[found] = MarkDenseVector(bytes, words, factor, start, end, masks);
+                    maskUsed += MaskLength(factor);
+                    next[found] = MarkDenseVector(bytes, words, factor, start, vectorEnd, masks);
                 }
                 else
                 {
@@ -160,6 +215,48 @@ public sealed class SieveHybrid : ISieve
             }
         }
         return this;
+    }
+
+    // The group pattern of the segmented run: its period at most PatternBits, built in the
+    // first SeedBits bits (a multiple of 64, at least twice PatternBits).
+    const int PatternBits = 1 << 14;
+    const int SeedBits = (1 << 14) + 1024;
+
+    // Copies the group's pattern from the seed over the rest of the buffer: bit i becomes
+    // bit i - period, for every i from seedEnd to the limit. Every member started marking
+    // at or before seedEnd - period, so the seed's last period bits are the full pattern.
+    // Returns false: the group is closed.
+    static bool CloseGroup(Span<ulong> words, int period, int seedEnd, int limit)
+    {
+        if (period == 1 || seedEnd >= limit)
+            return false;
+        int w = seedEnd >> 6;                  // seedEnd is a multiple of 64 here
+        int wEnd = (int)(((long)limit + 63) >> 6);
+        int back = period >> 6;                 // whole words back
+        int s = period & 63;                    // and bits
+        if (s == 0)
+        {
+            for (; w < wEnd; w++)
+                words[w] = words[w - back];
+            return false;
+        }
+        // word w = bits 64w - period ..: the high part of word w - back - 1, the low of w - back
+        int rs = 64 - s;
+        if (Vector512.IsHardwareAccelerated && back >= 9)
+        {
+            // Sources lie at least 9 words back, so a vector never reads what it writes.
+            Span<ulong> span = words.Slice(0, wEnd);
+            ref ulong at = ref MemoryMarshal.GetReference(span);
+            for (; w + 8 <= wEnd; w += 8)
+            {
+                var lo = Vector512.LoadUnsafe(ref at, (nuint)(w - back - 1));
+                var hi = Vector512.LoadUnsafe(ref at, (nuint)(w - back));
+                (Vector512.ShiftRightLogical(lo, rs) | Vector512.ShiftLeft(hi, s)).StoreUnsafe(ref at, (nuint)w);
+            }
+        }
+        for (; w < wEnd; w++)
+            words[w] = (words[w - back - 1] >> rs) | (words[w - back] << s);
+        return false;
     }
 
     // The stack buffer can start at any multiple of 8 bytes. Skipping to a cache line
@@ -179,28 +276,33 @@ public sealed class SieveHybrid : ISieve
         return MarkSparse(bytes, factor, idx, limit);
     }
 
-    // The masks of one factor: `factor` vectors, 4 * factor words. The pattern repeats
-    // every `factor` words, so mark the first quarter bit by bit and copy it. Marking all
-    // four quarters was three times slower.
+    // The masks of one factor: `factor` vectors, MaskLength(factor) words. The pattern
+    // repeats every `factor` words, so mark the first `factor` words bit by bit and copy
+    // them, doubling. Marking all of it bit by bit was three times slower.
     internal static void BuildMasks(Span<ulong> maskWords, int factor)
     {
         maskWords.Slice(0, factor).Clear();
         for (int j = factor >> 1; j < 64 * factor; j += factor)
             maskWords[j >> 6] |= 1UL << (j & 63);
-        maskWords.Slice(0, factor).CopyTo(maskWords.Slice(factor));
-        maskWords.Slice(0, 2 * factor).CopyTo(maskWords.Slice(2 * factor));
+        for (int have = factor; have < maskWords.Length; have *= 2)
+            maskWords.Slice(0, Math.Min(have, maskWords.Length - have)).CopyTo(maskWords.Slice(have));
     }
 
+    // The masks of the factor are built here, on the stack, each time it is marked.
     internal static int MarkDenseVector(Span<byte> bytes, Span<ulong> words, int factor, int idx, int limit)
     {
-        Span<ulong> maskWords = AlignToCacheLine(stackalloc ulong[4 * factor + 7]).Slice(0, 4 * factor);
+        Span<ulong> maskWords = AlignToCacheLine(stackalloc ulong[MaskLength(factor) + 7]).Slice(0, MaskLength(factor));
         BuildMasks(maskWords, factor);
         return MarkDenseVector(bytes, words, factor, idx, limit, maskWords);
     }
 
-    // 256-bit vectors where the CPU has them (x64 with AVX2), 128-bit otherwise (arm64).
+    // 512-bit vectors where the CPU has them (AVX-512), else 256-bit (AVX2), else 128-bit
+    // (arm64). On a Ryzen 9 9950X the 512-bit loop OR-ed 32 KB in L1 at 1.6 to 2.1 times
+    // the bytes per second of the 256-bit one.
     static int MarkDenseVector(Span<byte> bytes, Span<ulong> words, int factor, int idx, int limit, Span<ulong> maskWords)
     {
+        if (Vector512.IsHardwareAccelerated)
+            return MarkDenseVector512(bytes, words, factor, idx, limit, maskWords);
         return Vector256.IsHardwareAccelerated
             ? MarkDenseVector256(bytes, words, factor, idx, limit, maskWords)
             : MarkDenseVector128(bytes, words, factor, idx, limit, maskWords);
@@ -210,11 +312,15 @@ public sealed class SieveHybrid : ISieve
     // same words, so the pattern simply repeats after `factor` of these vectors too.
     internal static int MarkDenseVector128(Span<byte> bytes, Span<ulong> words, int factor, int idx, int limit, Span<ulong> maskWords)
     {
-        int v0 = (idx + 127) >> 7;
+        int v0 = idx >> 7;
         int v1 = limit >> 7;
         if (v0 >= v1)
             return MarkEach(bytes, factor, idx, limit);
-        idx = MarkEach(bytes, factor, idx, v0 << 7);
+        if ((idx & 127) >= factor)
+        {
+            MarkFirst(words, factor, idx, 2, maskWords);
+            v0++;
+        }
 
         var masks = MemoryMarshal.Cast<ulong, Vector128<ulong>>(maskWords.Slice(0, 2 * factor));
         var vectors = MemoryMarshal.Cast<ulong, Vector128<ulong>>(words);
@@ -245,11 +351,15 @@ public sealed class SieveHybrid : ISieve
     // so vector v gets mask number v % factor.
     internal static int MarkDenseVector256(Span<byte> bytes, Span<ulong> words, int factor, int idx, int limit, Span<ulong> maskWords)
     {
-        int v0 = (idx + 255) >> 8; // first whole vector at or after idx
+        int v0 = idx >> 8;         // the vector that holds idx
         int v1 = limit >> 8;       // end of the whole vectors below limit
         if (v0 >= v1)
             return MarkEach(bytes, factor, idx, limit);
-        idx = MarkEach(bytes, factor, idx, v0 << 8);
+        if ((idx & 255) >= factor)
+        {
+            MarkFirst(words, factor, idx, 4, maskWords);
+            v0++;
+        }
 
         var masks = MemoryMarshal.Cast<ulong, Vector256<ulong>>(maskWords);
         var vectors = MemoryMarshal.Cast<ulong, Vector256<ulong>>(words);
@@ -277,6 +387,55 @@ public sealed class SieveHybrid : ISieve
         return MarkEach(bytes, factor, idx, limit);
     }
 
+    // The 256-bit loop with 512-bit vectors, two to an iteration (the JIT does not unroll).
+    // Where no multiple lies below idx in its vector, as at the start of every later
+    // segment, that vector is OR-ed whole and needs no MarkFirst.
+    internal static int MarkDenseVector512(Span<byte> bytes, Span<ulong> words, int factor, int idx, int limit, Span<ulong> maskWords)
+    {
+        int v0 = idx >> 9;
+        int v1 = limit >> 9;
+        if (v0 >= v1)
+            return MarkEach(bytes, factor, idx, limit);
+        if ((idx & 511) >= factor)
+        {
+            MarkFirst(words, factor, idx, 8, maskWords);
+            v0++;
+        }
+
+        var masks = MemoryMarshal.Cast<ulong, Vector512<ulong>>(maskWords);
+        var vectors = MemoryMarshal.Cast<ulong, Vector512<ulong>>(words);
+
+        int v = v0;
+        int r = v0 % factor;
+        if (r != 0)
+        {
+            int stop = Math.Min(v1, v + factor - r);
+            for (; v < stop; v++, r++)
+                vectors[v] |= masks[r];
+        }
+        ref Vector512<ulong> m = ref MemoryMarshal.GetReference(masks);
+        nint pairs = masks.Length & ~1;
+        for (; v + factor <= v1; v += factor)
+        {
+            // One range check per run; the loop below stays inside it.
+            ref Vector512<ulong> d = ref MemoryMarshal.GetReference(vectors.Slice(v, masks.Length));
+            nint i = 0;
+            for (; i < pairs; i += 2)
+            {
+                Unsafe.Add(ref d, i) |= Unsafe.Add(ref m, i);
+                Unsafe.Add(ref d, i + 1) |= Unsafe.Add(ref m, i + 1);
+            }
+            if (i < masks.Length)
+                Unsafe.Add(ref d, i) |= Unsafe.Add(ref m, i);
+        }
+        for (r = 0; v < v1; v++, r++)
+            vectors[v] |= masks[r];
+
+        int gap = (v1 << 9) - idx;
+        idx += (gap + factor - 1) / factor * factor;
+        return MarkEach(bytes, factor, idx, limit);
+    }
+
     // Medium factors: whole blocks of `factor` words, 64 multiples each. Like all the
     // Mark methods it returns the index of the next multiple.
     static int MarkDense(Span<byte> bytes, Span<ulong> words, int factor, int idx, int limit)
@@ -299,6 +458,17 @@ public sealed class SieveHybrid : ISieve
         return MarkEach(bytes, factor, idx, limit);
     }
 
+    // The first vector of a marking loop, when multiples lie below idx in it: its words from
+    // idx on, without the bits below idx. The pattern repeats every `factor` words.
+    static void MarkFirst(Span<ulong> words, int factor, int idx, int vectorWords, Span<ulong> maskWords)
+    {
+        int w = idx >> 6;
+        int m = w % factor;
+        words[w] |= maskWords[m] & (ulong.MaxValue << (idx & 63));
+        while ((++w & (vectorWords - 1)) != 0)
+            words[w] |= maskWords[++m];
+    }
+
     static int MarkEach(Span<byte> bytes, int factor, int idx, int limit)
     {
         for (; idx < limit; idx += factor)
@@ -313,7 +483,7 @@ public sealed class SieveHybrid : ISieve
         if ((n & 1) == 0)
             return n == 2;
         int i = n >> 1;
-        return (_bits[i >> 3] & (1 << (i & 7))) == 0;
+        return (_bits[_offset + (i >> 3)] & (1 << (i & 7))) == 0;
     }
 
     public IEnumerable<uint> EnumeratePrimes()
@@ -321,7 +491,7 @@ public sealed class SieveHybrid : ISieve
         if (_sieveSize >= 2)
             yield return 2;
         for (int i = 1; i < _halfLimit; i++)
-            if ((_bits[i >> 3] & (1 << (i & 7))) == 0)
+            if ((_bits[_offset + (i >> 3)] & (1 << (i & 7))) == 0)
                 yield return (uint)(2 * i + 1);
     }
 
@@ -330,7 +500,7 @@ public sealed class SieveHybrid : ISieve
         if (_sieveSize < 2)
             return 0;
 
-        ReadOnlySpan<ulong> words = MemoryMarshal.Cast<byte, ulong>(_bits);
+        ReadOnlySpan<ulong> words = MemoryMarshal.Cast<byte, ulong>(_bits.AsSpan(_offset, _length));
         int composites = 0;
         int full = _halfLimit >> 6;
 
