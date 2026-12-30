@@ -1,7 +1,6 @@
 // ---------------------------------------------------------------------------
 // PrimeCPP.cpp : Davepl's updated version of Dave's Garage Prime Sieve
-//                solution_2 with block masks and sparse byte marking
-//                Contest-compliant version (discovers all primes algorithmically)
+//                solution_5 with single-factor masks and sparse byte marking
 //                Developed w/ assistance of ChatGPT-5 on Aug-31-2025
 // ---------------------------------------------------------------------------
 
@@ -32,10 +31,16 @@ using namespace std::chrono;
 
 const uint64_t DEFAULT_UPPER_LIMIT = 1'000'000LLU;
 
+// The optional grouped sweep defers some marks across factor searches.
+// Keep it available for comparison, with its own algorithm tag.
+#ifndef PRIMECPP_BASE
+#define PRIMECPP_BASE 1
+#endif
+
 // Below this step, use a repeating mask. Larger factors touch too few bits
 // in each block to justify loading and storing the whole block.
 #ifndef BITSTEP_WORDWISE_THRESHOLD
-#define BITSTEP_WORDWISE_THRESHOLD 128
+#define BITSTEP_WORDWISE_THRESHOLD (PRIMECPP_BASE ? 80 : 128)
 #endif
 
 class BitArray
@@ -48,16 +53,8 @@ class BitArray
     const size_t logicalSize;
     std::pmr::vector<uint8_t> array;
 
-    // Keep every small factor within the first block, including when
-    // the threshold is overridden at build time.
+    // In the grouped build the first block must contain every small factor.
     static constexpr size_t cutoff = std::clamp<size_t>(BITSTEP_WORDWISE_THRESHOLD, 3, 2 * blockBits);
-    static constexpr size_t groupSize = 5;
-
-    struct Factor
-    {
-        size_t step;
-        size_t nextBit;
-    };
 
     static size_t markUntil(uint8_t* data, size_t bit, size_t end, size_t step)
     {
@@ -65,6 +62,60 @@ class BitArray
             data[bit >> 3] |= uint8_t(1u << (bit & 7));
         return bit;
     }
+
+#if PRIMECPP_BASE
+    template <size_t step>
+    static void markDense(uint8_t* data, size_t length)
+    {
+        // Start at p² and mark up to the next 16-byte boundary. The array
+        // is padded to 64 bytes, so this prefix always fits.
+        constexpr size_t width = 16;
+        constexpr size_t start = step * step / 2;
+        constexpr size_t base = (start + 8 * width - 1) / (8 * width) * width;
+        markUntil(data, start, base * 8, step);
+
+        // A step of p bits repeats after p bytes. Build 16 periods for
+        // this factor alone so the OR loop can use full vector widths.
+        constexpr size_t cycle = width * step;
+        constexpr size_t offset = (step - (base * 8 - start) % step) % step;
+        alignas(64) uint8_t mask[cycle]{};
+#if defined(__clang__)
+        #pragma clang loop unroll(full)
+#endif
+        for (size_t bit = offset; bit < cycle * 8; bit += step)
+            mask[bit >> 3] |= uint8_t(1u << (bit & 7));
+
+        size_t i = base;
+        for (; i + cycle <= length; i += cycle)
+            for (size_t j = 0; j < cycle; ++j)
+                data[i + j] |= mask[j];
+        for (size_t j = 0; i < length; ++i, ++j)
+            data[i] |= mask[j];
+    }
+
+    // Unroll the odd candidate loop to give each mask a fixed size.
+    // Test every candidate in the live sieve, finishing the entire sweep
+    // for each prime before looking up the next candidate.
+    template <size_t f = 3>
+    void markSmallFactors(size_t root)
+    {
+        if constexpr (f < cutoff)
+        {
+            if (f > root)
+                return;
+            if (get(f))
+                markDense<f>(array.data(), array.size());
+            markSmallFactors<f + 2>(root);
+        }
+    }
+#else
+    static constexpr size_t groupSize = 5;
+
+    struct Factor
+    {
+        size_t step;
+        size_t nextBit;
+    };
 
     template <size_t N>
     void markGroup(const Factor* factors)
@@ -129,6 +180,7 @@ class BitArray
         for (size_t k = 0; k < count; ++k)
             markGroup<1>(factors + k);
     }
+#endif
 
     static void markSparse(uint8_t* data, size_t length, size_t factor)
     {
@@ -282,7 +334,8 @@ class prime_sieve
 
           // Following 2 lines added by rbergen to conform to drag race output format
           cerr << "\n";
-          cout << "davepl_array_optimized;" << passes << ";" << duration << ";" << threads << ";algorithm=base,faithful=yes,bits=1\n";
+          cout << "davepl_array_optimized;" << passes << ";" << duration << ";" << threads
+               << ";algorithm=" << (PRIMECPP_BASE ? "base" : "other") << ",faithful=yes,bits=1\n";
       }
 
 };
