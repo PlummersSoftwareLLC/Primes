@@ -10,13 +10,8 @@
 //!   reversed, and `logical_bit_mask` maps logical bits onto native word bits at
 //!   compile time.
 //!
-//! Base Sieve Compliance:
-//! - Sequentially scans odd numbers starting at 3 up to `floor(sqrt(limit))`.
-//! - Small primes (factor <= 129): dense word-parallel reset using compile-time generated masks.
-//! - Sparse primes (factor > 129): unrolled 8-step byte cycle using the canonical
-//!   byte order, so the same fast path works on every target endianness. Each
-//!   sparse factor is cleared immediately when found before searching for the
-//!   next prime.
+//! All factors are discovered sequentially from live flags. Small factors
+//! share a streaming pass over the suffix, and large ones mark in regions.
 
 use core::fmt::{self, Display, Formatter};
 use std::error::Error;
@@ -99,42 +94,55 @@ impl PrimeSieve {
         sieve
     }
 
-    /// Execute the faithful base sieve algorithm.
-    #[allow(
-        unsafe_code,
-        reason = "bit operations over validated allocation bounds"
-    )]
     fn run(&mut self) {
-        let words = self.raw_words.as_mut_slice();
-        let total_bits = self.size.total_bits;
-        let q = self.size.root;
-
-        let mut factor = 3;
-        while let Some(next_n) = (factor / 2..total_bits).find(|&n| {
-            let w = unsafe { *words.get_unchecked(n / 64) };
-            (w & logical_bit_mask(n)) == 0
-        }) {
-            factor = next_n * 2 + 1;
-
-            if factor > q {
-                break;
+        let words = &mut self.raw_words;
+        let dense_limit = self.size.root.min(DENSE_LIMIT);
+        // Finish the words containing the dense factors as we discover them.
+        // This lets us defer writes to the rest of the bitmap until a batch
+        // is full, without deferring any bit needed for the next lookup.
+        let prefix = dense_limit / 128 + 1;
+        let mut factors = [1; LANES];
+        let mut used = 0;
+        for p in (3..=dense_limit).step_by(2) {
+            if words[p / 128] & logical_bit_mask(p / 2) != 0 {
+                continue;
             }
-
-            if factor <= 129 {
-                reset_dense_prime(factor, words);
-            } else {
-                let start_bit = (factor * factor) >> 1;
-                clear_factor_unrolled(words, start_bit, factor, total_bits);
+            for bit in (p * p / 2..prefix * 64).step_by(p) {
+                words[bit / 64] |= logical_bit_mask(bit);
             }
-
-            factor += 2;
+            factors[used] = p;
+            used += 1;
+            if used == LANES {
+                mark_dense(&mut words[prefix..], prefix, factors);
+                factors = [1; LANES];
+                used = 0;
+            }
+        }
+        if used != 0 {
+            mark_dense(&mut words[prefix..], prefix, factors);
         }
 
-        // Mask out padding bits beyond the limit in the final word.
-        if self.size.tail_padding_mask != 0 {
-            if let Some(last) = words.last_mut() {
-                *last |= self.size.tail_padding_mask;
+        // Keep the scattered byte writes in a cache-sized region. Each
+        // group of eight belongs to the region containing its first hit,
+        // even when its last hits fall just over the boundary.
+        let bits = self.size.total_bits;
+        for lo in (0..bits).step_by(REGION_BITS) {
+            let end = (lo + REGION_BITS).min(bits);
+            for p in (DENSE_LIMIT + 2..=self.size.root).step_by(2) {
+                let square = p * p / 2;
+                if square >= end {
+                    break;
+                }
+                if words[p / 128] & logical_bit_mask(p / 2) == 0 {
+                    let stride = 8 * p;
+                    let start = square + lo.saturating_sub(square).div_ceil(stride) * stride;
+                    mark_sparse(words, p, start, end, bits);
+                }
             }
+        }
+
+        if let Some(last) = words.last_mut() {
+            *last |= self.size.tail_padding_mask;
         }
     }
 
@@ -173,294 +181,111 @@ impl PrimeSieve {
     }
 }
 
-// =========================================================================
-// Dense Resetters (factor <= 129): Word-parallel Chunk Processing
-// =========================================================================
+// On Apple Silicon the 62,504-byte race bitmap fits in one region,
+// so the sparse factors only need to be scanned once.
+const APPLE_SILICON: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+const DENSE_LIMIT: usize = if APPLE_SILICON { 127 } else { 181 };
+const REGION_KIB: usize = if APPLE_SILICON { 64 } else { 16 };
+const REGION_BITS: usize = REGION_KIB * 1024 * 8;
+const LANES: usize = 4;
+const CHUNK: usize = 128;
 
-#[inline(always)]
-fn reset_dense_prime(factor: usize, words: &mut [u64]) {
-    // One arm for every odd stride in 3..=129, prime or not. The arms only
-    // select a block width; they do not encode which of these numbers are prime.
-    match factor {
-        3 => FastDenseResetter::<3>::reset(words),
-        5 => FastDenseResetter::<5>::reset(words),
-        7 => FastDenseResetter::<7>::reset(words),
-        9 => FastDenseResetter::<9>::reset(words),
-        11 => FastDenseResetter::<11>::reset(words),
-        13 => FastDenseResetter::<13>::reset(words),
-        15 => FastDenseResetter::<15>::reset(words),
-        17 => FastDenseResetter::<17>::reset(words),
-        19 => FastDenseResetter::<19>::reset(words),
-        21 => FastDenseResetter::<21>::reset(words),
-        23 => FastDenseResetter::<23>::reset(words),
-        25 => FastDenseResetter::<25>::reset(words),
-        27 => FastDenseResetter::<27>::reset(words),
-        29 => FastDenseResetter::<29>::reset(words),
-        31 => FastDenseResetter::<31>::reset(words),
-        33 => FastDenseResetter::<33>::reset(words),
-        35 => FastDenseResetter::<35>::reset(words),
-        37 => FastDenseResetter::<37>::reset(words),
-        39 => FastDenseResetter::<39>::reset(words),
-        41 => FastDenseResetter::<41>::reset(words),
-        43 => FastDenseResetter::<43>::reset(words),
-        45 => FastDenseResetter::<45>::reset(words),
-        47 => FastDenseResetter::<47>::reset(words),
-        49 => FastDenseResetter::<49>::reset(words),
-        51 => FastDenseResetter::<51>::reset(words),
-        53 => FastDenseResetter::<53>::reset(words),
-        55 => FastDenseResetter::<55>::reset(words),
-        57 => FastDenseResetter::<57>::reset(words),
-        59 => FastDenseResetter::<59>::reset(words),
-        61 => FastDenseResetter::<61>::reset(words),
-        63 => FastDenseIndexedResetter::<63>::reset(words),
-        65 => FastDenseIndexedResetter::<65>::reset(words),
-        67 => FastDenseIndexedResetter::<67>::reset(words),
-        69 => FastDenseIndexedResetter::<69>::reset(words),
-        71 => FastDenseIndexedResetter::<71>::reset(words),
-        73 => FastDenseIndexedResetter::<73>::reset(words),
-        75 => FastDenseIndexedResetter::<75>::reset(words),
-        77 => FastDenseIndexedResetter::<77>::reset(words),
-        79 => FastDenseIndexedResetter::<79>::reset(words),
-        81 => FastDenseIndexedResetter::<81>::reset(words),
-        83 => FastDenseIndexedResetter::<83>::reset(words),
-        85 => FastDenseIndexedResetter::<85>::reset(words),
-        87 => FastDenseIndexedResetter::<87>::reset(words),
-        89 => FastDenseIndexedResetter::<89>::reset(words),
-        91 => FastDenseIndexedResetter::<91>::reset(words),
-        93 => FastDenseIndexedResetter::<93>::reset(words),
-        95 => FastDenseIndexedResetter::<95>::reset(words),
-        97 => FastDenseIndexedResetter::<97>::reset(words),
-        99 => FastDenseIndexedResetter::<99>::reset(words),
-        101 => FastDenseIndexedResetter::<101>::reset(words),
-        103 => FastDenseIndexedResetter::<103>::reset(words),
-        105 => FastDenseIndexedResetter::<105>::reset(words),
-        107 => FastDenseIndexedResetter::<107>::reset(words),
-        109 => FastDenseIndexedResetter::<109>::reset(words),
-        111 => FastDenseIndexedResetter::<111>::reset(words),
-        113 => FastDenseIndexedResetter::<113>::reset(words),
-        115 => FastDenseIndexedResetter::<115>::reset(words),
-        117 => FastDenseIndexedResetter::<117>::reset(words),
-        119 => FastDenseIndexedResetter::<119>::reset(words),
-        121 => FastDenseIndexedResetter::<121>::reset(words),
-        123 => FastDenseIndexedResetter::<123>::reset(words),
-        125 => FastDenseIndexedResetter::<125>::reset(words),
-        127 => FastDenseIndexedResetter::<127>::reset(words),
-        129 => FastDenseIndexedResetter::<129>::reset(words),
-        _ => unreachable!("dense reset called for factor {factor} outside 3..=129"),
+// Each odd stride, including composite strides, gets a row. Row zero
+// (stride 1) is all zeros, for unused lanes of the last batch.
+type Pattern = [u64; DENSE_LIMIT + CHUNK];
+static MASKS: [Pattern; DENSE_LIMIT / 2 + 1] = {
+    let mut table = [[0; DENSE_LIMIT + CHUNK]; DENSE_LIMIT / 2 + 1];
+    let mut p = 3;
+    while p <= DENSE_LIMIT {
+        // One full cycle is p words (64 hits). Repeat enough of it
+        // to read a whole chunk from any starting phase without wrapping.
+        let mut bit = p / 2;
+        while bit < (p + CHUNK) * 64 {
+            table[p / 2][bit / 64] |= logical_bit_mask(bit);
+            bit += p;
+        }
+        p += 2;
     }
-}
+    table
+};
 
-struct FastDenseResetter<const P: usize>;
-
-impl<const P: usize> FastDenseResetter<P> {
-    const MASKS: [u64; P] = generate_masks::<P>();
-
-    #[inline(never)]
-    pub fn reset(words: &mut [u64]) {
-        let (chunks, rem) = words.as_chunks_mut::<P>();
-        for chunk in chunks {
-            let mut w = 0;
-            while w < P {
-                chunk[w] |= Self::MASKS[w];
-                w += 1;
+// The prefix already contains p itself. All hits here are odd multiples
+// >= 3*p. As with a scalar sieve, overlapping strikes are harmless.
+fn mark_dense(words: &mut [u64], offset: usize, factors: [usize; LANES]) {
+    let rows = factors.map(|p| &MASKS[p / 2]);
+    let mut phase = factors.map(|p| offset % p);
+    let advance = factors.map(|p| CHUNK % p);
+    let (chunks, tail) = words.as_chunks_mut::<CHUNK>();
+    for chunk in chunks {
+        let masks: [_; LANES] = std::array::from_fn(|j| &rows[j][phase[j]..phase[j] + CHUNK]);
+        // Unit-stride reads allow LLVM to vectorize the combined update.
+        for i in 0..CHUNK {
+            let mut word = chunk[i];
+            for mask in masks {
+                word |= mask[i];
+            }
+            chunk[i] = word;
+        }
+        for j in 0..LANES {
+            phase[j] += advance[j];
+            if phase[j] >= factors[j] {
+                phase[j] -= factors[j];
             }
         }
-
-        let mut w = 0;
-        while w < rem.len() {
-            rem[w] |= Self::MASKS[w];
-            w += 1;
-        }
-
-        // Restore prime bit
-        let factor_idx = P / 2;
-        if let Some(w) = words.get_mut(factor_idx / 64) {
-            *w &= !logical_bit_mask(factor_idx);
+    }
+    for j in 0..LANES {
+        for (word, mask) in tail.iter_mut().zip(&rows[j][phase[j]..]) {
+            *word |= mask;
         }
     }
 }
 
-const fn generate_masks<const P: usize>() -> [u64; P] {
-    let mut masks = [0u64; P];
-    let mut w = 0;
-    while w < P {
-        masks[w] = compute_word_mask(P, w);
-        w += 1;
-    }
-    masks
-}
-
-const fn compute_word_mask(p: usize, w: usize) -> u64 {
-    let mut mask = 0u64;
-    let mut b = 0;
-    while b < 64 {
-        let n = 2 * (w * 64 + b) + 1;
-        if n.is_multiple_of(p) {
-            mask |= logical_bit_mask(b);
-        }
-        b += 1;
-    }
-    mask
-}
-
-struct FastDenseIndexedResetter<const P: usize>;
-
-impl<const P: usize> FastDenseIndexedResetter<P> {
-    const INDICES: [usize; 64] = compute_pattern_indices::<P>();
-    const MASKS: [u64; 64] = compute_pattern_masks::<P>();
-
-    #[inline(never)]
-    pub fn reset(words: &mut [u64]) {
-        let (chunks, rem) = words.as_chunks_mut::<P>();
-        for chunk in chunks {
-            const CHUNK_SIZE: usize = 16;
-            let (idx_chunks, _) = Self::INDICES.as_chunks::<CHUNK_SIZE>();
-            let (mask_chunks, _) = Self::MASKS.as_chunks::<CHUNK_SIZE>();
-            let mut c = 0;
-            while c < idx_chunks.len() {
-                let idxs = &idx_chunks[c];
-                let masks = &mask_chunks[c];
-                let mut i = 0;
-                while i < CHUNK_SIZE {
-                    chunk[idxs[i]] |= masks[i];
-                    i += 1;
-                }
-                c += 1;
-            }
-        }
-
-        let mut i = 0;
-        while i < 64 {
-            let idx = Self::INDICES[i];
-            if idx < rem.len() {
-                rem[idx] |= Self::MASKS[i];
-            } else {
-                break;
-            }
-            i += 1;
-        }
-
-        // Restore prime bit
-        let factor_idx = P / 2;
-        if let Some(w) = words.get_mut(factor_idx / 64) {
-            *w &= !logical_bit_mask(factor_idx);
-        }
-    }
-}
-
-const fn compute_pattern_indices<const P: usize>() -> [usize; 64] {
-    let start = P / 2;
-    let mut pattern = [0usize; 64];
-    let mut i = 0;
-    while i < 64 {
-        let rel_bit = start + i * P;
-        pattern[i] = rel_bit / 64;
-        i += 1;
-    }
-    pattern
-}
-
-const fn compute_pattern_masks<const P: usize>() -> [u64; 64] {
-    let start = P / 2;
-    let mut pattern = [0u64; 64];
-    let mut i = 0;
-    while i < 64 {
-        let rel_bit = start + i * P;
-        pattern[i] = logical_bit_mask(rel_bit);
-        i += 1;
-    }
-    pattern
-}
-
-// =========================================================================
-// Sparse Resetters (factor > 129): 8-step Unrolled Byte Cycle
-// =========================================================================
-
-// The bitmap uses canonical byte order on every target, so the same 8-step
-// byte cycle works on both little-endian and big-endian hardware.
-const MASKS_MOD1: [u8; 8] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80];
-const MASKS_MOD3: [u8; 8] = [0x10, 0x80, 0x04, 0x20, 0x01, 0x08, 0x40, 0x02];
-const MASKS_MOD5: [u8; 8] = [0x10, 0x02, 0x40, 0x08, 0x01, 0x20, 0x04, 0x80];
-const MASKS_MOD7: [u8; 8] = [0x01, 0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02];
-
-#[allow(
-    unsafe_code,
-    reason = "raw byte pointer is derived from the exclusive word slice and bounded by total_bits"
-)]
-#[inline(always)]
-fn clear_factor_unrolled(words: &mut [u64], start_bit: usize, factor: usize, total_bits: usize) {
-    // Derive a byte pointer for the unrolled marking loop. No byte reference is
-    // created, so there is no aliasing between byte and word views.
-    let data = words.as_mut_ptr().cast::<u8>();
-    match (factor & 7) as u8 {
-        1 => unsafe { clear_factor_const_masks::<1>(data, start_bit, factor, total_bits) },
-        3 => unsafe { clear_factor_const_masks::<3>(data, start_bit, factor, total_bits) },
-        5 => unsafe { clear_factor_const_masks::<5>(data, start_bit, factor, total_bits) },
-        _ => unsafe { clear_factor_const_masks::<7>(data, start_bit, factor, total_bits) },
+#[inline]
+fn mark_sparse(words: &mut [u64], p: usize, start: usize, end: usize, bits: usize) {
+    // A group starts at p²/2 + k*8*p, so p mod 8 determines all eight
+    // bit positions. Specializing just four cases gives immediate masks.
+    match p & 7 {
+        1 => mark_groups::<1>(words, p, start, end, bits),
+        3 => mark_groups::<3>(words, p, start, end, bits),
+        5 => mark_groups::<5>(words, p, start, end, bits),
+        _ => mark_groups::<7>(words, p, start, end, bits),
     }
 }
 
 #[allow(
     unsafe_code,
-    reason = "pointer offsets stay strictly within checked total_bits limit"
+    reason = "byte updates within a checked group of eight consecutive hits"
 )]
 #[inline(always)]
-unsafe fn clear_factor_const_masks<const PATTERN: u8>(
-    data: *mut u8,
-    start_bit: usize,
-    factor: usize,
-    total_bits: usize,
+fn mark_groups<const R: usize>(
+    words: &mut [u64],
+    p: usize,
+    mut pos: usize,
+    end: usize,
+    bits: usize,
 ) {
-    let masks = match PATTERN {
-        1 => MASKS_MOD1,
-        3 => MASKS_MOD3,
-        5 => MASKS_MOD5,
-        _ => MASKS_MOD7,
-    };
-
-    let step8_bits = factor << 3;
-    if start_bit + step8_bits > total_bits {
-        let mut bit_idx = start_bit;
-        unsafe {
-            while bit_idx < total_bits {
-                *data.add(bit_idx >> 3) |= 1 << (bit_idx & 7);
-                bit_idx += factor;
+    let bytes = words.as_mut_ptr().cast::<u8>();
+    let full_end = end.min(bits.saturating_sub(7 * p));
+    assert!(bits <= words.len() * 64);
+    let first_shift = (R * R / 2) & 7;
+    while pos < full_end {
+        for i in 0..8 {
+            let shift = (first_shift + i * R) & 7;
+            let offset = ((pos & 7) + i * p) / 8;
+            // SAFETY: pos/8 + offset addresses the byte
+            // of pos + i*p <= pos + 7*p < bits. The pointer comes from
+            // the exclusive slice, with no overlapping word accesses.
+            unsafe {
+                *bytes.add(pos / 8 + offset) |= 1 << shift;
             }
         }
-        return;
+        pos += 8 * p;
     }
-
-    let base_byte = start_bit >> 3;
-    let o0 = 0;
-    let o1 = ((start_bit + factor) >> 3) - base_byte;
-    let o2 = ((start_bit + 2 * factor) >> 3) - base_byte;
-    let o3 = ((start_bit + 3 * factor) >> 3) - base_byte;
-    let o4 = ((start_bit + 4 * factor) >> 3) - base_byte;
-    let o5 = ((start_bit + 5 * factor) >> 3) - base_byte;
-    let o6 = ((start_bit + 6 * factor) >> 3) - base_byte;
-    let o7 = ((start_bit + 7 * factor) >> 3) - base_byte;
-
-    unsafe {
-        let start_ptr = data.add(base_byte);
-        let end_ptr = data.add((total_bits - 1 - 7 * factor) >> 3);
-        let mut ptr = start_ptr;
-        while ptr < end_ptr {
-            *ptr.add(o0) |= masks[0];
-            *ptr.add(o1) |= masks[1];
-            *ptr.add(o2) |= masks[2];
-            *ptr.add(o3) |= masks[3];
-            *ptr.add(o4) |= masks[4];
-            *ptr.add(o5) |= masks[5];
-            *ptr.add(o6) |= masks[6];
-            *ptr.add(o7) |= masks[7];
-            ptr = ptr.add(factor);
-        }
-
-        let bytes_done = ptr.offset_from(start_ptr) as usize;
-        let mut bit_idx = start_bit + (bytes_done << 3);
-        while bit_idx < total_bits {
-            *data.add(bit_idx >> 3) |= 1 << (bit_idx & 7);
-            bit_idx += factor;
+    // Only the final group in the whole allocation can be incomplete.
+    if pos < end {
+        while pos < bits {
+            words[pos / 64] |= logical_bit_mask(pos);
+            pos += p;
         }
     }
 }
@@ -505,6 +330,43 @@ const fn logical_bit_mask(bit: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_reference_at_boundaries() {
+        // Independent, uncompressed Eratosthenes, including even numbers.
+        let mut expected = vec![true; (4 * REGION_BITS).max(1_000_000) + 2];
+        expected[..2].fill(false);
+        for p in 2..=expected.len().isqrt() {
+            if expected[p] {
+                for multiple in (p * p..expected.len()).step_by(p) {
+                    expected[multiple] = false;
+                }
+            }
+        }
+
+        // Include partially filled batches, vector tails, the transition
+        // to sparse marking, and groups crossing region boundaries.
+        let boundaries = [
+            128 * (CHUNK + 1),
+            DENSE_LIMIT * DENSE_LIMIT,
+            131 * 131,
+            191 * 191,
+            2 * REGION_BITS,
+            4 * REGION_BITS,
+            1_000_000,
+        ];
+        let limits = (2..=512).chain(boundaries.into_iter().flat_map(|n| n - 1..=n + 1));
+        for limit in limits {
+            let sieve = PrimeSieve::new(SieveSize::new(limit).unwrap());
+            let mut count = 0;
+            for (n, &prime) in expected[..=limit].iter().enumerate() {
+                assert_eq!(sieve.is_prime(n), prime, "limit={limit}, n={n}");
+                count += usize::from(prime);
+            }
+            assert_eq!(sieve.count_primes(), count, "limit={limit}");
+            assert!(!sieve.is_prime(limit + 1));
+        }
+    }
 
     #[test]
     fn test_standard_historical_sizes() {
