@@ -73,5 +73,20 @@
 		"algorithm": "base",
 		"bits": 1,
 		"faithful": true
+	},
+
+	{
+		"label": "pbednarcik-go-hybrid",
+		"sieve": "hybrid",
+		"algorithm": "base",
+		"bits": 1,
+		"faithful": true
+	},
+	{
+		"label": "pbednarcik-go-hybrid-seg-32k",
+		"sieve": "hybrid-seg",
+		"algorithm": "other",
+		"bits": 1,
+		"faithful": true
 	}
 ]
