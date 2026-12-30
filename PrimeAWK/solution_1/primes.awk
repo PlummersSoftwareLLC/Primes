@@ -13,8 +13,8 @@ BEGIN {
 
 function reset()
 {
-    # Reset the bit array
-    for (i = 0; i < size; i+=2)
+    # Reset the odd flags. The sieve uses only these flags.
+    for (i = 1; i < size; i+=2)
     {
         rawbits[i] = 1;
     }
