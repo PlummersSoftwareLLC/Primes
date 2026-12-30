@@ -284,12 +284,12 @@ static inline bool ATTR_ALWAYS_INLINE bitarray_get(const BitArray* ba, size_t n)
 // ---------------------------------------------------------------------------
 // mark_multiples_wheel30
 //
-// For small primes (stride <= 127): builds a stride-byte tile encoding all
-// composite classes, expands it 16x into a wide tile, then ORs across the
-// sieve in stride*16-byte blocks.  No hardcoded prime values — stride is a
-// runtime quantity, so the vectorized inner loop uses a runtime bound.
-//
-// For large primes (stride > 127): 8-deep strided scatter.
+// For small primes (stride <= 143): builds a stride-byte periodic tile,
+// expands it 32x, then ORs from byte zero in stride*32-byte blocks.
+// Starting at byte zero keeps the vector accesses aligned and eliminates
+// the scalar prefix. The prime itself is restored afterwards.
+// For large primes (stride > 143): 8-deep strided scatter from p^2.
+// Small-factor marking improvements contributed by bilbs84.
 // ---------------------------------------------------------------------------
 static void mark_multiples_wheel30(uint8_t* PRIMEC_RESTRICT arr,
                                     size_t byteCount, uint64_t p)
@@ -298,6 +298,54 @@ static void mark_multiples_wheel30(uint8_t* PRIMEC_RESTRICT arr,
     const uint32_t p_mod30 = p32 % 30u;
     const size_t   stride  = (size_t)p;
     const uint8_t* smask_row = SMASKS_TABLE[WHEEL30_INDEX[p_mod30]];
+
+    if (stride <= 143) {
+        const size_t blk = stride * 32;
+        alignas(32) uint8_t wide_tile[143 * 32];
+        memset(wide_tile, 0, stride);
+        for (int qi = 0; qi < 8; qi++) {
+            const size_t tile_off = (size_t)(p32 * (uint32_t)WHEEL30_RESIDUE[qi] / 30u);
+            wide_tile[tile_off] |= smask_row[qi];
+        }
+
+        // Repeat the mask 32 times by doubling. Every block is a multiple
+        // of 32 bytes and begins at the same phase of the prime's period.
+        for (size_t filled = stride; filled < blk; filled *= 2)
+            memcpy(wide_tile + filled, wide_tile, filled);
+
+        size_t pos = 0;
+#if defined(PRIMEC_VECTOR_AVX2)
+        // bitarray_init normally provides 64-byte alignment, but its malloc
+        // fallback need not do so. Use aligned SIMD only when it is safe.
+        if ((uintptr_t)arr % 32 == 0) {
+            for (; pos + blk <= byteCount; pos += blk) {
+                for (size_t j = 0; j < blk; j += 32) {
+                    __m256i a = _mm256_load_si256((const __m256i*)(arr + pos + j));
+                    __m256i m = _mm256_load_si256((const __m256i*)(wide_tile + j));
+                    _mm256_store_si256((__m256i*)(arr + pos + j), _mm256_or_si256(a, m));
+                }
+            }
+        } else
+#endif
+        {
+            // Portable path, also safe for an unaligned allocation.
+            for (; pos + blk <= byteCount; pos += blk) {
+                VECTORIZE_HINT
+                for (size_t j = 0; j < blk; j++)
+                    arr[pos + j] |= wide_tile[j];
+            }
+        }
+
+        const size_t tail = byteCount - pos;
+        VECTORIZE_HINT
+        for (size_t j = 0; j < tail; j++)
+            arr[pos + j] |= wide_tile[j];
+
+        // The full periodic mask marks p as well as its composite multiples.
+        // No other prime can be divisible by p.
+        arr[p / 30] &= (uint8_t)~(1u << WHEEL30_INDEX[p_mod30]);
+        return;
+    }
 
     size_t  first_bytes[8];
     uint8_t smasks[8];
@@ -324,81 +372,26 @@ static void mark_multiples_wheel30(uint8_t* PRIMEC_RESTRICT arr,
 
     if (!any_valid) return;
 
-    if (stride <= 127) {
-        alignas(32) uint8_t tile[256];
-        memset(tile, 0, stride);
-        size_t tile_start = 0;
-        for (int qi = 0; qi < 8; qi++) {
-            if (smasks[qi] == 0) continue;
-            const size_t tile_off = (size_t)(p32 * (uint32_t)WHEEL30_RESIDUE[qi] / 30u);
-            tile[tile_off] |= smasks[qi];
-            const size_t ts_qi = first_bytes[qi] - tile_off + (tile_off ? stride : 0);
-            if (ts_qi > tile_start) tile_start = ts_qi;
-        }
-        for (int qi = 0; qi < 8; qi++) {
-            if (smasks[qi] == 0) continue;
-            const uint8_t mask = smasks[qi];
-            for (size_t pos = first_bytes[qi]; pos < tile_start && pos < byteCount; pos += stride)
-                arr[pos] |= mask;
-        }
-
-        if (tile_start >= byteCount) return;
-
-        // Generic wide-tile: expand tile 16x using doubling memcpy (O(log 16) calls),
-        // then OR across the sieve. Doubling amortises overhead for small strides.
-        // VECTORIZE_HINT tells the compiler loop iterations are independent (enables SIMD).
-        const size_t blk = stride * 16;
-        alignas(32) uint8_t wide_tile[256 * 16]; // max buffer: 256*16 = 4096 bytes
-        memcpy(wide_tile, tile, stride);
-        size_t wt_filled = stride;
-        while (wt_filled * 2 <= blk) {
-            memcpy(wide_tile + wt_filled, wide_tile, wt_filled);
-            wt_filled *= 2;
-        }
-        if (wt_filled < blk)
-            memcpy(wide_tile + wt_filled, wide_tile, blk - wt_filled);
-
-        uint8_t* PRIMEC_RESTRICT _a = arr;
-        const uint8_t* PRIMEC_RESTRICT _wt = wide_tile;
-        size_t _b = tile_start;
-        for (; _b + blk <= byteCount; _b += blk) {
-            VECTORIZE_HINT
-            for (size_t _j = 0; _j < blk; _j++)
-                _a[_b + _j] |= _wt[_j];
-        }
-        for (; _b + stride <= byteCount; _b += stride) {
-            VECTORIZE_HINT
-            for (size_t _j = 0; _j < stride; _j++)
-                _a[_b + _j] |= tile[_j];
-        }
-        {
-            const size_t tail_bytes = byteCount - _b;
-            VECTORIZE_HINT
-            for (size_t _j = 0; _j < tail_bytes; _j++)
-                _a[_b + _j] |= tile[_j];
-        }
-    } else {
-        // Large p: 8-deep strided scatter
-        for (int qi = 0; qi < 8; qi++) {
-            if (smasks[qi] == 0) continue;
-            const uint8_t mask = smasks[qi];
-            size_t pos = first_bytes[qi];
-            if (byteCount >= stride * 7) {
-                const size_t end8 = byteCount - stride * 7;
-                while (pos < end8) {
-                    arr[pos]            |= mask;
-                    arr[pos + stride]   |= mask;
-                    arr[pos + stride*2] |= mask;
-                    arr[pos + stride*3] |= mask;
-                    arr[pos + stride*4] |= mask;
-                    arr[pos + stride*5] |= mask;
-                    arr[pos + stride*6] |= mask;
-                    arr[pos + stride*7] |= mask;
-                    pos += stride * 8;
-                }
+    // Large p: 8-deep strided scatter
+    for (int qi = 0; qi < 8; qi++) {
+        if (smasks[qi] == 0) continue;
+        const uint8_t mask = smasks[qi];
+        size_t pos = first_bytes[qi];
+        if (byteCount >= stride * 7) {
+            const size_t end8 = byteCount - stride * 7;
+            while (pos < end8) {
+                arr[pos]            |= mask;
+                arr[pos + stride]   |= mask;
+                arr[pos + stride*2] |= mask;
+                arr[pos + stride*3] |= mask;
+                arr[pos + stride*4] |= mask;
+                arr[pos + stride*5] |= mask;
+                arr[pos + stride*6] |= mask;
+                arr[pos + stride*7] |= mask;
+                pos += stride * 8;
             }
-            while (pos < byteCount) { arr[pos] |= mask; pos += stride; }
         }
+        while (pos < byteCount) { arr[pos] |= mask; pos += stride; }
     }
 }
 
@@ -445,9 +438,9 @@ static void prime_sieve_run(prime_sieve* ps)
 
 static size_t prime_sieve_count(const prime_sieve* ps)
 {
-    size_t         count     = 3;   // primes 2, 3, 5 not stored in array
     const uint8_t* arr       = ps->bits.array;
     const uint64_t limit     = ps->bits.logicalSize;
+    size_t         count     = (limit >= 2) + (limit >= 3) + (limit >= 5); // not stored in array
     const size_t   last_byte = (size_t)(limit / 30);
     const uint32_t lim_mod   = (uint32_t)(limit % 30);
     const size_t   byte_limit = (last_byte < ps->bits.byteSize) ? last_byte : ps->bits.byteSize;
