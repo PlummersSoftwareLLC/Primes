@@ -21,21 +21,29 @@ The cofactors start in the wheel block containing `p`, so some multiples
 below `p*p` are marked again. The first block includes cofactor 1, so the
 sieve restores the bit for `p` after marking.
 
-Both entry points report `algorithm=wheel,faithful=yes,bits=1`. The default
-runs one worker. The optional parallel entry sums the completed passes of
-independent PHP workers and includes their startup and final validation in its
-wall time. Each worker checks that its last sieve contains 78,498 primes.
+The image runs the single-worker benchmark first, then the parallel benchmark
+with one PHP worker per logical CPU reported by `nproc`. Both entries report
+`algorithm=wheel,faithful=yes,bits=1`. The parallel entry sums the workers'
+completed passes and includes their startup and final validation in its wall
+time. Each worker checks that its last sieve contains 78,498 primes.
 
 ## Run
 
 From this directory, build the official PHP 8.5.12 Alpine CLI image with
-OPcache tracing JIT enabled, then run either entry point. The image sets
+OPcache tracing JIT enabled, then run both benchmarks. The image sets
 `opcache.file_update_protection=0` so OPcache can compile the bundled scripts
 even when their modification times are less than two seconds old.
 
 ```sh
 docker build -t primes-php-wheel .
 docker run --rm primes-php-wheel
+```
+
+To run either benchmark individually, pass its script name and, for the
+parallel benchmark, the desired worker count.
+
+```sh
+docker run --rm primes-php-wheel PrimePHP.php
 docker run --rm primes-php-wheel parallel.php 16
 ```
 
@@ -51,9 +59,9 @@ boundaries, prime squares, 41 cubed, one million, and ten million.
 
 ## Example output
 
-Single-worker and 16-worker runs on an AMD Ryzen 9 7950X under Linux amd64
+A default container run on an AMD Ryzen 9 7950X with 32 logical CPUs under Linux amd64
 
 ```text
-LauJosefsen-wheel;35180;5.000131046;1;algorithm=wheel,faithful=yes,bits=1
-LauJosefsen-wheel-par;515019;5.037574935;16;algorithm=wheel,faithful=yes,bits=1
+LauJosefsen-wheel;35396;5.000075452;1;algorithm=wheel,faithful=yes,bits=1
+LauJosefsen-wheel-par;508374;5.041386000;32;algorithm=wheel,faithful=yes,bits=1
 ```
