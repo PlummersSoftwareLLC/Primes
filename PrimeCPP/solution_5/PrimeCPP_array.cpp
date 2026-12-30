@@ -413,9 +413,10 @@ int main(int argc, char **argv)
     if (bPerformance && !cThreadsRequested)
     {
         targets = performance::targets();
-        cThreads = targets.empty() ? 1u : static_cast<unsigned>(targets.size());
-        if (targets.empty() && !bQuiet)
-            cerr << "Could not determine physical cores. Using one worker.\n";
+        if (!targets.empty())
+            cThreads = static_cast<unsigned>(targets.size());
+        else if (!bQuiet)
+            cerr << "Could not determine physical cores. Using all hardware threads.\n";
     }
     auto llUpperLimit = (ullLimitRequested ? ullLimitRequested : DEFAULT_UPPER_LIMIT);
 

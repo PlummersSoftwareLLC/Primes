@@ -34,7 +34,8 @@ threads can give higher total throughput.
   core, using the Intel hybrid P-core list or CPU capacity when available.
   On Windows it selects the highest available processor efficiency class.
   Both request affinity for each worker to avoid sharing SMT siblings.
-- If core topology is unavailable, performance mode falls back to one worker.
+- If core topology is unavailable, performance mode uses all hardware
+  threads, just like a direct run without `-P`.
 
 Use `./run.sh -t 16` to request a specific thread count. An explicit
 `-t` or `--threads` overrides automatic selection and placement. Running
