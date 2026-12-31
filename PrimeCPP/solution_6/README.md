@@ -1,5 +1,12 @@
 # C++ solution by j6c-001 (L0 consteval mod-30 wheel)
 
+![Algorithm](https://img.shields.io/badge/Algorithm-base-green)
+![Algorithm](https://img.shields.io/badge/Algorithm-wheel-yellowgreen)
+![Faithfulness](https://img.shields.io/badge/Faithful-yes-green)
+![Parallelism](https://img.shields.io/badge/Parallel-yes-green)
+![Parallelism](https://img.shields.io/badge/Parallel-no-green)
+![Bit count](https://img.shields.io/badge/Bits-1-green)
+
 Faithful (`faithful=yes`) C++23 + [L0](https://github.com/j6c-001/L0) Sieve of Eratosthenes implementations powered by `consteval`-compiled, zero-branch, zero-`idiv` L0 kernels.
 
 ## Algorithms Included
