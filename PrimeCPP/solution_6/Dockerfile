@@ -1,14 +1,14 @@
 FROM gcc:15-bookworm AS build
 
 WORKDIR /opt/app
-RUN git clone https://github.com/j6c-001/L0.git /opt/l0 \
-    && git -C /opt/l0 checkout 733597b
-COPY PrimeL0.cpp .
+RUN git clone https://github.com/j6c-001/L01Q.git /opt/l01q \
+    && git -C /opt/l01q checkout f3e0764
+COPY PrimeL01Q.cpp .
 RUN g++ -O3 -march=native -std=c++23 -Wall -Wextra -Wpedantic \
     -static-libstdc++ -static-libgcc \
-    -I/opt/l0/include -pthread PrimeL0.cpp -o PrimeL0
+    -I/opt/l01q/include -pthread PrimeL01Q.cpp -o PrimeL01Q
 
 FROM debian:bookworm-slim
 WORKDIR /opt/app
-COPY --from=build /opt/app/PrimeL0 /opt/app/PrimeL0
-ENTRYPOINT ["./PrimeL0"]
+COPY --from=build /opt/app/PrimeL01Q /opt/app/PrimeL01Q
+ENTRYPOINT ["./PrimeL01Q"]

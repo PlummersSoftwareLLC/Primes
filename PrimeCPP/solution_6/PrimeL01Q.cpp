@@ -1,18 +1,18 @@
 // =============================================================================
-// Dave's Garage Primes (PlummersSoftwareLLC/Primes) — L0 + C++23 Submission
+// Dave's Garage Primes (PlummersSoftwareLLC/Primes) — L01Q + C++23 Submission
 // =============================================================================
 // Faithful (faithful=yes) Sieve of Eratosthenes implementations powered by
-// L0 consteval-compiled branchless, zero-idiv kernels:
-//   1. l0_base     : algorithm=base,faithful=yes,bits=1   (1-thread, odds-only 1-bit)
-//   2. l0_wheel    : algorithm=wheel,faithful=yes,bits=1  (1-thread, L1d mod-30 8-spoke wheel)
-//   3. l0_wheel_mt : algorithm=wheel,faithful=yes,bits=1  (multi-thread, pinned cores)
+// L01Q consteval-compiled branchless, zero-idiv kernels:
+//   1. l01q_base     : algorithm=base,faithful=yes,bits=1   (1-thread, odds-only 1-bit)
+//   2. l01q_wheel    : algorithm=wheel,faithful=yes,bits=1  (1-thread, L1d mod-30 8-spoke wheel)
+//   3. l01q_wheel_mt : algorithm=wheel,faithful=yes,bits=1  (multi-thread, pinned cores)
 //
 // Official output format:
 //   <label>;<passes>;<duration_sec>;<threads>;algorithm=<alg>,faithful=yes,bits=1
 // =============================================================================
 
-#include <l0/l0.h>
-#include <l0/thread.h>
+#include <l01q/l01q.h>
+#include <l01q/thread.h>
 
 #include <algorithm>
 #include <array>
@@ -32,11 +32,11 @@
 namespace {
 
 // =============================================================================
-// L0 Consteval-Compiled Kernels (0 branches, 0 hardware integer divides)
+// L01Q Consteval-Compiled Kernels (0 branches, 0 hardware integer divides)
 // =============================================================================
 
 // 1. Branchless 32-step integer square root
-constexpr auto kIsqrt = l0::compile<R"(
+constexpr auto kIsqrt = l01q::compile<R"(
     fn isqrt_u64(n: u64) -> u64 {
         let mut rem: u64 = n;
         let mut res: u64 = 0;
@@ -50,11 +50,11 @@ constexpr auto kIsqrt = l0::compile<R"(
         return res;
     }
 )">();
-static_assert(l0::audit(kIsqrt).branches == 0 && l0::audit(kIsqrt).idivs == 0);
+static_assert(l01q::audit(kIsqrt).branches == 0 && l01q::audit(kIsqrt).idivs == 0);
 static_assert(kIsqrt(1000000ULL) == 1000ULL);
 
 // 2. Branchless odd-integer -> (word_index, bit_mask) for algorithm=base
-constexpr auto kOddBit = l0::compile<R"(
+constexpr auto kOddBit = l01q::compile<R"(
     fn odd_bit(odd_val: u64) -> (u64, u64) {
         let idx = odd_val >> 1;
         let word = idx >> 6;
@@ -62,10 +62,10 @@ constexpr auto kOddBit = l0::compile<R"(
         return (word, mask);
     }
 )">();
-static_assert(l0::audit(kOddBit).branches == 0 && l0::audit(kOddBit).idivs == 0);
+static_assert(l01q::audit(kOddBit).branches == 0 && l01q::audit(kOddBit).idivs == 0);
 
 // 3. Branchless mod-30 wheel bounds: (q_lim = isqrt(limit), max_blk = q_lim / 30)
-constexpr auto kWheelBounds = l0::compile<R"(
+constexpr auto kWheelBounds = l01q::compile<R"(
     fn wheel_bounds(limit: u64) -> (u64, u64) {
         let mut rem: u64 = limit;
         let mut q: u64 = 0;
@@ -79,10 +79,10 @@ constexpr auto kWheelBounds = l0::compile<R"(
         return (q, q / 30);
     }
 )">();
-static_assert(l0::audit(kWheelBounds).branches == 0 && l0::audit(kWheelBounds).idivs == 0);
+static_assert(l01q::audit(kWheelBounds).branches == 0 && l01q::audit(kWheelBounds).idivs == 0);
 
 // 4. Branchless mod-30 decomposition (used at consteval to emit .rodata 8x8 wheel tables!)
-constexpr auto kMod30Pos = l0::compile<R"(
+constexpr auto kMod30Pos = l01q::compile<R"(
     fn mod30_pos(n: u64) -> (u64, u64) {
         let q = n / 30;
         let r = n % 30;
@@ -97,10 +97,10 @@ constexpr auto kMod30Pos = l0::compile<R"(
         return (q, 1 << b);
     }
 )">();
-static_assert(l0::audit(kMod30Pos).branches == 0 && l0::audit(kMod30Pos).idivs == 0);
+static_assert(l01q::audit(kMod30Pos).branches == 0 && l01q::audit(kMod30Pos).idivs == 0);
 
 // 5. Branchless mod-30 tail mask for countPrimes(): returns (full_bytes, valid_8bit_mask)
-constexpr auto kWheelTailMask = l0::compile<R"(
+constexpr auto kWheelTailMask = l01q::compile<R"(
     fn wheel_tail_mask(limit: u64) -> (u64, u64) {
         let full = limit / 30;
         let rem  = limit % 30;
@@ -115,9 +115,9 @@ constexpr auto kWheelTailMask = l0::compile<R"(
         return (full, m0 | m1 | m2 | m3 | m4 | m5 | m6 | m7);
     }
 )">();
-static_assert(l0::audit(kWheelTailMask).branches == 0 && l0::audit(kWheelTailMask).idivs == 0);
+static_assert(l01q::audit(kWheelTailMask).branches == 0 && l01q::audit(kWheelTailMask).idivs == 0);
 
-// Consteval-generated .rodata 8x8 mod-30 wheel tables (built directly by L0 kMod30Pos):
+// Consteval-generated .rodata 8x8 mod-30 wheel tables (built directly by L01Q kMod30Pos):
 // For p = 30*blk + r_a and f = 30*f_blk + r_b:
 //   p * f = 30 * (p * f_blk + blk * r_b + carry[a][b]) + res(mask[a][b])
 struct WheelTables {
@@ -218,7 +218,7 @@ public:
 // 2. Faithful Mod-30 Wheel Sieve (algorithm=wheel, faithful=yes, bits=1)
 //    Packs the 8 coprime residues {1, 7, 11, 13, 17, 19, 23, 29} mod 30 into
 //    1 byte per 30 integers: N=1,000,000 fits in 33.3 KB (L1d-resident!).
-//    Uses L0 magic-div mod-30 decomposition + 8-spoke unrolled inner marking.
+//    Uses L01Q magic-div mod-30 decomposition + 8-spoke unrolled inner marking.
 // =============================================================================
 class PrimeSieveWheel {
     uint64_t limit_;
@@ -250,7 +250,7 @@ public:
                 const uint64_t p = blk * 30ULL + kWheel.res[spoke];
                 if (p > q_lim) break;
 
-                // Zero-division spoke setup using L0 consteval-generated .rodata tables:
+                // Zero-division spoke setup using L01Q consteval-generated .rodata tables:
                 // j[s] = p * (blk + (s < spoke)) + blk * kWheel.res[s] + kWheel.carry[spoke][s]
                 const uint64_t p_blk  = p * blk;
                 const uint64_t p_blk1 = p_blk + p;
@@ -362,7 +362,7 @@ void run_drag_race(std::string_view label, std::string_view alg,
 
         for (unsigned tid = 0; tid < threads; ++tid) {
             workers.emplace_back([&, tid] {
-                l0::thread::pin_current_thread(static_cast<int>(tid));
+                l01q::thread::pin_current_thread(static_cast<int>(tid));
                 uint64_t local_passes = 0;
                 std::unique_ptr<SieveT> sieve;
                 while (!stop.load(std::memory_order_relaxed)) {
@@ -405,12 +405,12 @@ int main(int argc, char** argv) {
     }
 
     // 1. Official faithful base (1-thread)
-    run_drag_race<PrimeSieveBase>("l0_base", "base", limit, seconds, 1);
+    run_drag_race<PrimeSieveBase>("l01q_base", "base", limit, seconds, 1);
     // 2. Official faithful mod-30 wheel (1-thread)
-    run_drag_race<PrimeSieveWheel>("l0_wheel", "wheel", limit, seconds, 1);
+    run_drag_race<PrimeSieveWheel>("l01q_wheel", "wheel", limit, seconds, 1);
     // 3. Official faithful mod-30 wheel (multi-thread, pinned cores)
     if (hw_threads > 1) {
-        run_drag_race<PrimeSieveWheel>("l0_wheel_mt", "wheel", limit, seconds, hw_threads);
+        run_drag_race<PrimeSieveWheel>("l01q_wheel_mt", "wheel", limit, seconds, hw_threads);
     }
 
     return 0;
