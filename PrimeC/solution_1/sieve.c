@@ -49,14 +49,16 @@ unsigned int usqrt(int n)
     unsigned int x;
     unsigned int xLast;
 
-    xLast = 0;
+    xLast = n;
     x = n / 2;
 
-    while (x != xLast) {
+    // If n + 1 is a perfect square, x alternates between two values.
+    // Thus, stop when x does not decrease.
+    while (x < xLast) {
         xLast = x;
         x = (x + n / x) / 2;
     }
-    return x;
+    return xLast;
 }
 
 //
@@ -152,7 +154,8 @@ SIEVE *primes8of30(int maxNumber) {
         // identical pattern.
         unsigned int iStop = indexOf(maxNumber);
         unsigned int i = base;
-        for (; i <= iStop - cumOffset;) {
+        // If cumOffset is more than iStop, iStop - cumOffset wraps to a very large number.
+        for (; cumOffset <= iStop && i <= iStop - cumOffset;) {
             for (int j = 0; j < iUsed; j++) {
                 buffer[i] |= masks[j];
                 i = i + offsets[j];
