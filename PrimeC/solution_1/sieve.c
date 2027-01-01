@@ -100,8 +100,11 @@ SIEVE *primes8of30(int maxNumber) {
     // First step is from 7 to 11 (steps[1]).
     unsigned int step = 1;
 
+    unsigned int iStop = indexOf(maxNumber);
+    unsigned int maxBit = ((unsigned int)maxNumber - 1) >> 1;
+
     // Look for next prime
-    for (p = 7; p <= maxFactor; p += steps[step], step = (step + 1) % 8) {
+    for (p = 7; p <= maxFactor; p += steps[step], step = (step + 1) & 7) {
         // A 1 bit means it's composite - keep searching.
         if (buffer[indexOf(p)] & maskOf(p)) {
             continue;
@@ -110,62 +113,86 @@ SIEVE *primes8of30(int maxNumber) {
         count++;
         // if (p < 1000) printf("%d, ", p);
 
-        // The following loop is the hotspot for this algorithm.
-        // No need to start less than p^2 since all those
-        // multiples have already been marked.
+        if (p < (unsigned int)(BITS_PER_WORD / 2)) {
+            // The following loop is the hotspot for small primes where
+            // multiple hits land in the same 64-bit word.
+            // No need to start less than p^2 since all those
+            // multiples have already been marked.
 
-        // Performance optimization: since the bit mask we or
-        // into the word (and the index offset added to the base)
-        // RECUR every 64 iterations of this loop (for 64-bit words), we
-        // can precalculate them and use them over and over until the end
-        // of the sieve array.
+            // Performance optimization: since the bit mask we or
+            // into the word (and the index offset added to the base)
+            // RECUR every 64 iterations of this loop (for 64-bit words), we
+            // can precalculate them and use them over and over until the end
+            // of the sieve array.
 
-        unsigned int base = indexOf(p * p);
-        unsigned int cumOffset = 0;
+            unsigned int base = indexOf(p * p);
+            unsigned int cumOffset = 0;
 
-        for (int i = 0; i < BITS_PER_WORD; i++) {
-            masks[i] = 0;
-        }
-
-        int iUsed = 0;
-        int offset = 0;
-
-        for (int i = 0, m = p * p; i < BITS_PER_WORD; i++, m += 2 * p) {
-            masks[iUsed] |= maskOf(m);
-            offset = indexOf(m + 2 * p) - indexOf(m);
-            // Don't advance to a new word unless the next
-            // bit is in the same word!
-            if (offset != 0) {
-                offsets[iUsed] = offset;
-                iUsed++;
-                cumOffset += offset;
+            for (int i = 0; i < BITS_PER_WORD; i++) {
+                masks[i] = 0;
             }
-        }
 
-        // In this case, the bits in the last word can just
-        // be merged to the first.
-        if (offset == 0) {
-            masks[0] |= masks[iUsed];
-        }
+            int iUsed = 0;
+            int offset = 0;
 
-        // In all cases, iUsed will be 1 BEYOND the last mask used.
+            for (int i = 0, m = p * p; i < BITS_PER_WORD; i++, m += 2 * p) {
+                masks[iUsed] |= maskOf(m);
+                offset = indexOf(m + 2 * p) - indexOf(m);
+                // Don't advance to a new word unless the next
+                // bit is in the same word!
+                if (offset != 0) {
+                    offsets[iUsed] = offset;
+                    iUsed++;
+                    cumOffset += offset;
+                }
+            }
 
-        // Now just rip through the array or-ing in these masks in an
-        // identical pattern.
-        unsigned int iStop = indexOf(maxNumber);
-        unsigned int i = base;
-        // If cumOffset is more than iStop, iStop - cumOffset wraps to a very large number.
-        for (; cumOffset <= iStop && i <= iStop - cumOffset;) {
-            for (int j = 0; j < iUsed; j++) {
+            // In this case, the bits in the last word can just
+            // be merged to the first.
+            if (offset == 0) {
+                masks[0] |= masks[iUsed];
+            }
+
+            // In all cases, iUsed will be 1 BEYOND the last mask used.
+
+            // Now just rip through the array or-ing in these masks in an
+            // identical pattern.
+            unsigned int i = base;
+            // If cumOffset is more than iStop, iStop - cumOffset wraps to a very large number.
+            for (; cumOffset <= iStop && i <= iStop - cumOffset;) {
+                for (int j = 0; j < iUsed; j++) {
+                    buffer[i] |= masks[j];
+                    i = i + offsets[j];
+                }
+            }
+
+            // Finish last few words being careful about array bounds.
+            for (int j = 0; j < iUsed && i <= iStop; j++) {
                 buffer[i] |= masks[j];
                 i = i + offsets[j];
             }
-        }
-
-        // Finish last few words being careful about array bounds.
-        for (int j = 0; j < iUsed && i <= iStop; j++) {
-            buffer[i] |= masks[j];
-            i = i + offsets[j];
+        } else {
+            // For p >= 32, a word holds at most two odd multiples, so merging masks gains little.
+            // Step with the mod-30 wheel instead: only 8 of every 15 odd multiples are written.
+            unsigned int d0 = p * (steps[(step + 0) & 7] >> 1);
+            unsigned int d1 = p * (steps[(step + 1) & 7] >> 1);
+            unsigned int d2 = p * (steps[(step + 2) & 7] >> 1);
+            unsigned int d3 = p * (steps[(step + 3) & 7] >> 1);
+            unsigned int d4 = p * (steps[(step + 4) & 7] >> 1);
+            unsigned int d5 = p * (steps[(step + 5) & 7] >> 1);
+            unsigned int d6 = p * (steps[(step + 6) & 7] >> 1);
+            unsigned int d7 = p * (steps[(step + 7) & 7] >> 1);
+            unsigned int b = (p * p) >> 1;
+            while (b <= maxBit) {
+                buffer[b >> 6] |= (WORD)1 << (b & 63); b += d0; if (b > maxBit) break;
+                buffer[b >> 6] |= (WORD)1 << (b & 63); b += d1; if (b > maxBit) break;
+                buffer[b >> 6] |= (WORD)1 << (b & 63); b += d2; if (b > maxBit) break;
+                buffer[b >> 6] |= (WORD)1 << (b & 63); b += d3; if (b > maxBit) break;
+                buffer[b >> 6] |= (WORD)1 << (b & 63); b += d4; if (b > maxBit) break;
+                buffer[b >> 6] |= (WORD)1 << (b & 63); b += d5; if (b > maxBit) break;
+                buffer[b >> 6] |= (WORD)1 << (b & 63); b += d6; if (b > maxBit) break;
+                buffer[b >> 6] |= (WORD)1 << (b & 63); b += d7;
+            }
         }
     }
 
