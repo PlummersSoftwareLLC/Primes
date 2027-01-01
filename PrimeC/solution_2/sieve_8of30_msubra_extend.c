@@ -174,37 +174,43 @@ typedef struct {
     AllocationKind allocationKind;
 } BitArray;
 
-// Wheel-30: 1 byte per 30 numbers, and one spare byte for the last turn of
-// mark_multiples_wheel30.
+// Wheel-30: 1 byte per 30 numbers.
 static inline size_t ba_storage_size(size_t n) {
-    return n / 30 + 2;
+    return n / 30 + 1;
+}
+
+// Room after the flags. The last turn of mark_class for a factor p can write up
+// to p bytes past them, and p is at most sqrt(n). Nothing reads these bytes.
+static inline size_t ba_room(size_t n) {
+    return (size_t)sqrt((double)n) + 1;
 }
 
 static void bitarray_init(BitArray* ba, size_t size)
 {
     ba->logicalSize = size;
     ba->byteSize    = ba_storage_size(size);
+    const size_t allocSize = ba->byteSize + ba_room(size);
 
 #if defined(_WIN32)
-    void* ptr = _aligned_malloc(ba->byteSize, 64);
+    void* ptr = _aligned_malloc(allocSize, 64);
     if (ptr) {
         ba->array           = (uint8_t*)ptr;
         ba->allocationKind  = ALLOC_WIN_ALIGNED;
     } else {
-        ba->array           = (uint8_t*)malloc(ba->byteSize);
+        ba->array           = (uint8_t*)malloc(allocSize);
         ba->allocationKind  = ALLOC_NEW_ARRAY;
     }
 #else
     void* ptr = NULL;
-    if (posix_memalign(&ptr, 64, ba->byteSize) == 0 && ptr) {
+    if (posix_memalign(&ptr, 64, allocSize) == 0 && ptr) {
         ba->array           = (uint8_t*)ptr;
         ba->allocationKind  = ALLOC_POSIX_ALIGNED;
     } else {
-        ba->array           = (uint8_t*)malloc(ba->byteSize);
+        ba->array           = (uint8_t*)malloc(allocSize);
         ba->allocationKind  = ALLOC_NEW_ARRAY;
     }
 #endif
-    // No memset here: bitarray_presieve writes every byte.
+    // No memset here: bitarray_presieve writes every byte that has flags.
 }
 
 // Write one block: the union of the ten masks, each from its current position.
@@ -293,62 +299,54 @@ static inline bool ATTR_ALWAYS_INLINE bitarray_get(const BitArray* ba, size_t n)
 //   flag: the one for r*s mod 30
 //
 // A "turn" is the group of multiples that share t. The next turn is p bytes
-// further on. Three things keep a turn cheap:
+// further on. Four things keep a turn cheap:
 //
 //  - s is a compile-time constant, so each flag and the floor() are as well.
 //  - r ascends, so the writes do too. Neighbouring ones are often in the same
 //    cache line, and recent cores can complete two of those per cycle.
 //  - Multiples of 7 are marked by the presieve. Which r they have repeats every
 //    7 turns, so those writes are left out of a cycle of 7 unrolled turns.
+//  - Only the start of a turn is compared with the end of the flags. The last
+//    turn may run past it, into the room that bitarray_init allocates for that.
 // ---------------------------------------------------------------------------
 #define MARK(t, r) \
     if ((30 * (t) + (r)) % 7 != 0) \
         pos[g##r + (r) * s / 30] |= WHEEL30_FLAG((r) * s);
 #define TURN(t) \
     case t: \
-        if (UNLIKELY(pos > last_full)) break; \
+        if (UNLIKELY(pos >= end)) break; \
         MARK(t, 1) MARK(t, 7) MARK(t, 11) MARK(t, 13) \
         MARK(t, 17) MARK(t, 19) MARK(t, 23) MARK(t, 29) \
         pos += p;
 #define NEXT __attribute__((fallthrough));
-// The last turn may run past the end. Those writes go to the spare byte.
-#define MARK_LAST(r) { \
-    size_t k = offset + g##r + (r) * s / 30; \
-    k = k < spare ? k : spare; \
-    arr[k] |= WHEEL30_FLAG((r) * s); }
 
-static inline void ATTR_ALWAYS_INLINE mark_class(uint8_t* PRIMEC_RESTRICT arr, size_t spare,
+static inline void ATTR_ALWAYS_INLINE mark_class(uint8_t* PRIMEC_RESTRICT arr, size_t bytes,
                                                  size_t g, const unsigned s)
 {
     const size_t p  = 30 * g + s;
     const size_t g1 = g, g7 = 7*g, g11 = 11*g, g13 = 13*g, g17 = 17*g, g19 = 19*g, g23 = 23*g, g29 = 29*g;
-    uint8_t*             pos       = arr + g * p;      // the turn that contains p*p
-    const uint8_t* const last_full = arr + spare - p;  // p*p is in the array, so spare > p
+    uint8_t*             pos = arr + g * p;  // the turn that contains p*p
+    const uint8_t* const end = arr + bytes;
 
     switch (g % 7) {
         for (;;) {
             TURN(0) NEXT TURN(1) NEXT TURN(2) NEXT TURN(3) NEXT TURN(4) NEXT TURN(5) NEXT TURN(6)
         }
     }
-
-    const size_t offset = (size_t)(pos - arr);
-    MARK_LAST(1)  MARK_LAST(7)  MARK_LAST(11) MARK_LAST(13)
-    MARK_LAST(17) MARK_LAST(19) MARK_LAST(23) MARK_LAST(29)
 }
 
-// arr[spare] is the byte after the last one with flags.
-static inline void mark_multiples_wheel30(uint8_t* PRIMEC_RESTRICT arr, size_t spare,
+static inline void mark_multiples_wheel30(uint8_t* PRIMEC_RESTRICT arr, size_t bytes,
                                           size_t g, int residue_index)
 {
     switch (residue_index) {
-        case 0:  mark_class(arr, spare, g,  1); break;
-        case 1:  mark_class(arr, spare, g,  7); break;
-        case 2:  mark_class(arr, spare, g, 11); break;
-        case 3:  mark_class(arr, spare, g, 13); break;
-        case 4:  mark_class(arr, spare, g, 17); break;
-        case 5:  mark_class(arr, spare, g, 19); break;
-        case 6:  mark_class(arr, spare, g, 23); break;
-        default: mark_class(arr, spare, g, 29); break;
+        case 0:  mark_class(arr, bytes, g,  1); break;
+        case 1:  mark_class(arr, bytes, g,  7); break;
+        case 2:  mark_class(arr, bytes, g, 11); break;
+        case 3:  mark_class(arr, bytes, g, 13); break;
+        case 4:  mark_class(arr, bytes, g, 17); break;
+        case 5:  mark_class(arr, bytes, g, 19); break;
+        case 6:  mark_class(arr, bytes, g, 23); break;
+        default: mark_class(arr, bytes, g, 29); break;
     }
 }
 
@@ -372,7 +370,7 @@ static void prime_sieve_run(prime_sieve* ps)
     const uint64_t limit   = ps->bits.logicalSize;
     const uint64_t q       = (uint64_t)sqrt((double)limit);
     uint8_t* PRIMEC_RESTRICT arr = ps->bits.array;
-    const size_t spare     = ps->bits.byteSize - 1;
+    const size_t bytes     = ps->bits.byteSize;
     const size_t qByte     = (size_t)(q / 30);
 
     // The presieve covers the primes up to 97. Find all others in the sieve.
@@ -387,7 +385,7 @@ static void prime_sieve_run(prime_sieve* ps)
             uint64_t p = (uint64_t)30 * byte_i + WHEEL30_RESIDUE[bit_j];
             if (p > q) return;
 
-            mark_multiples_wheel30(arr, spare, byte_i, bit_j);
+            mark_multiples_wheel30(arr, bytes, byte_i, bit_j);
         }
     }
 }

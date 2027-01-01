@@ -75,7 +75,8 @@ with two additional optimizations over the standard 8-of-30 approach:
    That makes all bit masks constants, and puts the writes in ascending order,
    so that neighbouring writes often share a cache line. The loop is unrolled
    over 7 wheel turns, which allows it to leave out the multiples of 7 that the
-   presieve has already marked.
+   presieve has already marked. Only the start of a turn is compared with the end
+   of the flags: the array has room after them, so the last turn needs no checks.
 
 Both were contributed by ssnozenoszka-code. They replace the earlier 17017-byte
 template and the periodic tiles for primes up to 143, the aligned version of which
@@ -167,12 +168,12 @@ alternating five-second runs, in passes per second over all threads.
 
 | Threads | Before | After | Improvement |
 |--------:|-------:|------:|------------:|
-| 1 | 35,336 | 66,082 | +87.0% |
-| 32 | 365,665 | 729,836 | +99.6% |
+| 1 | 36,484 | 69,855 | +91.5% |
+| 32 | 360,031 | 751,825 | +108.8% |
 
 ```text
-msubra_8of30_extend;330425;5.00021;1;algorithm=wheel,faithful=yes,bits=1
-msubra_8of30_extend;3649989;5.00111;32;algorithm=wheel,faithful=yes,bits=1
+msubra_8of30_extend;349296;5.00027;1;algorithm=wheel,faithful=yes,bits=1
+msubra_8of30_extend;3763230;5.00546;32;algorithm=wheel,faithful=yes,bits=1
 ```
 
 The sections below precede this change.
