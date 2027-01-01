@@ -21,8 +21,8 @@ A collection of high-performance, 1-bit Wheel 8-of-30 (primes 2, 3, 5) Sieves of
 ### `cokieminer-sieve` by @CokieMiner
 
 1. **Residue-Packed Bitmap Layout:** Only the eight residues coprime to 30 are given flags, packed exactly 8 bits per 30 numbers into one byte per group (33,334 bytes at limit 1,000,000). Multiples of 2, 3, and 5 have no flags.
-2. **Runtime Seed Pattern Generation:** At runtime on every pass, periodic seed patterns covering primes through 89 are generated directly in the allocated buffer.
-3. **Hole-Skipping Marking Streams:** Remaining factors are found in the sieve using fixed-mask marking streams that omit flags already marked by the prime 7 seed pattern, eliminating redundant cache writes.
+2. Rust generates ten periodic divisibility masks from the wheel primes between 7 and 97 at compile time. Each pass allocates a fresh bitmap, combines the masks in 256-byte blocks, and restores the flags for the seed primes.
+3. Each pass discovers the remaining factors in the bitmap up to the square root of the limit. Starting at the square of each factor, the sieve marks eight candidate multiples per wheel turn. Grouping them by output bit gives each position a constant bit mask. One bounds check covers a full turn, and the last partial turn checks each byte separately.
 4. **Multithreaded Scaling:** Supports independent workers using `std::thread`, with private sieves and memory allocations per worker.
 
 ## Run instructions
@@ -61,11 +61,18 @@ bonnhatnguyen-rust-wheel8-par;225881;5.007622;20;algorithm=wheel,faithful=yes,bi
 ```
 
 ### `cokieminer-sieve` by @CokieMiner
-Executed on an AMD Ryzen AI 7 350 (16 threads) running Linux / Rust 1.85:
+On an Intel Core i9-12900KS, Docker under WSL 2 ran both versions with the same Dockerfile (Rust 1.99, Debian trixie, linux/amd64). Each run sieved to 1,000,000 for five seconds. The table shows median passes per second over three runs per configuration. All runs reported 78,498 primes.
+
+| Threads | Before (05bc9c9) | After | Change |
+| --- | ---: | ---: | ---: |
+| 1 | 41,942 | 58,778 | +40.1% |
+| 24 (`--threads auto`) | 384,860 | 608,890 | +58.2% |
+
+Example output from the first Docker run of the optimized version follows.
 
 ```text
-CokieMiner_rust_w30;199391;5.000019767;1;algorithm=wheel,faithful=yes,bits=1
-CokieMiner_rust_w30;1359830;5.000430594;16;algorithm=wheel,faithful=yes,bits=1
+CokieMiner_rust_w30;293889;5.000001997;1;algorithm=wheel,faithful=yes,bits=1
+CokieMiner_rust_w30;3055935;5.000961609;24;algorithm=wheel,faithful=yes,bits=1
 ```
 
 ## License
