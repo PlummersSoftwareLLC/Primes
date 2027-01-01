@@ -58,6 +58,13 @@ ELucasCurrie_8bit;15633;5.0;1;algorithm=base,faithful=yes,bits=8
 ### `primesieve_wheel.mojo` on an M1 Max Mac (8 performance and 2 efficiency cores), Mojo 1.3.0
 
 ```
-a-manraj-infrastream_wheel_simd;234273;5.000018;1;algorithm=wheel,faithful=yes,bits=1
-a-manraj-infrastream_wheel_simd_parallel;1608560;5.000081;10;algorithm=wheel,faithful=yes,bits=1
+a-manraj-infrastream_wheel_simd;234177;5.000017;1;algorithm=wheel,faithful=yes,bits=1
+a-manraj-infrastream_wheel_simd_parallel;1715534;5.00009;10;algorithm=wheel,faithful=yes,bits=1
+```
+
+### `primesieve_wheel.mojo` in Docker on an AMD EPYC 9V74 (GitHub-hosted runner, 4 logical cores)
+
+```
+a-manraj-infrastream_wheel_simd;190150;5.000022725;1;algorithm=wheel,faithful=yes,bits=1
+a-manraj-infrastream_wheel_simd_parallel;417550;5.000032927;4;algorithm=wheel,faithful=yes,bits=1
 ```

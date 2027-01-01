@@ -12,11 +12,8 @@ one bit for each of the 8 residues r. A set bit marks a composite.
    marked already.
 """
 
-from std.atomic import Atomic
 from std.bit import pop_count
 from std.ffi import c_int, external_call
-from std.math import sqrt
-from std.memory import MutOpaquePointer
 from std.memory.alloc import unsafe_alloc
 from std.sys import argv
 from std.sys.info import num_logical_cores
@@ -37,34 +34,17 @@ comptime BLOCK = 64
 
 # The primes that are known in advance: 2, 3 and 5 are the wheel, and these are
 # the presieve. All other primes are found in the sieve.
+# fmt: off
 comptime SEEDS = [
-    7,
-    11,
-    13,
-    17,
-    19,
-    23,
-    29,
-    31,
-    37,
-    41,
-    43,
-    47,
-    53,
-    59,
-    61,
-    67,
-    71,
-    73,
-    79,
-    83,
-    89,
+    7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79,
+    83, 89
 ]
-comptime SEED_COUNT = 21
-comptime LAST_SEED = 89
+# fmt: on
+comptime SEED_COUNT = len(SEEDS)
+comptime LAST_SEED = SEEDS[SEED_COUNT - 1]
 
-# The patterns of the presieve: 7 * 11 * 13, and nine pairs of primes.
-comptime PRESIEVE_LAYERS = 10
+# The patterns of the presieve: 7 * 11 * 13, and the other primes in pairs.
+comptime PRESIEVE_LAYERS = 1 + (SEED_COUNT - 3) // 2
 
 # Found primes up to this are marked with SIMD, in groups of this many.
 comptime DENSE_MAX = 113
@@ -87,7 +67,7 @@ def padded(length: Int) -> Int:
 
 
 def seed_pair(layer: Int) -> Int:
-    """The index of the first prime of a pair, for the layers 1 to 9."""
+    """The index of the first prime of a pair, for each layer after 0."""
     return 2 * layer + 1
 
 
@@ -181,7 +161,8 @@ struct WheelSieve(Movable):
         self.flags = unsafe_alloc[UInt8](
             (self.length + BLOCK - 1) & ~(BLOCK - 1), alignment=BLOCK
         )
-        # One block of working memory: the patterns, then the two lists.
+        # One block of working memory: the patterns, then a Row and 8 multipliers
+        # for each row, then the lists of found primes.
         var rows = self.length // LAST_SEED + 2
         self.patterns = unsafe_alloc[UInt8](
             PATTERN_BYTES + 64 * rows + 32 * (CHUNK + 1), alignment=BLOCK
@@ -317,6 +298,7 @@ struct WheelSieve(Movable):
             var count = Int(self.before[unsafe_offset=end][j])
             var k = self.multipliers.unsafe_offset(j * rows)
             var i = Int(first[j])
+            # Unrolled by hand: with the simple loop, a pass takes about 20% longer.
             while i + 4 <= count:
                 comptime for u in range(4):
                     at[unsafe_offset=p * Int(k[unsafe_offset=i + u])] |= flag
