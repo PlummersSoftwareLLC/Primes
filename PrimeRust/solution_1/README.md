@@ -1,4 +1,4 @@
-# Rust solution by @mike-barber and @CokieMiner
+# Rust solution by @mike-barber, @CokieMiner and @ShortyCM
 
 ![Algorithm](https://img.shields.io/badge/Algorithm-base-green)
 ![Faithfulness](https://img.shields.io/badge/Faithful-yes-green)
@@ -12,6 +12,7 @@ Contributors:
 - Kai Rese @Kulasko https://github.com/Kulasko -- numerous idiomatic improvements and detailed code review
 - @GordonBGood -- for plenty of collaboration on the `unrolled-hybrid` and `extreme-hybrid` solutions; check out his solutions, including Nim, Chapel, Haskell and Julia.
 - CokieMiner @CokieMiner https://github.com/CokieMiner -- author of `cokieminer-base-sieve` (dependency-free 1-bit base sieve)
+- @ShortyCM https://github.com/ShortyCM -- author of `shortycm-base-sieve`
 
 This is a somewhat Rust-idiomatic version that has the storage of prime flags abstracted out, with the prime sieve algorithm generic over the storage. Two kinds of storage are implemented:
     
@@ -210,6 +211,51 @@ CokieMiner_rust_base;755788;5.000204;8;algorithm=base,faithful=yes,bits=1
 
 `run.sh` runs the new entry single-threaded and at the physical-core count; the existing `prime-sieve-rust` runs are unchanged. Diagnostics such as the prime count and validation status are written to stderr.
 
+## ShortyCM base sieve
+
+`shortycm-base-sieve` creates a fresh one-bit-per-odd bitmap on each pass.
+It checks odd candidates in order from 3 through the integer square root of
+the limit. Each factor finishes marking all its odd multiples from its square
+before the search resumes.
+
+For odd strides through 111, the first block has a mask that starts at the
+factor's square. A second mask repeats every factor-sized block of 64-bit
+words. The code generates masks for every odd stride in range, including
+composite strides. The current bitmap determines which ones get used.
+
+For larger factors on little-endian targets, eight strikes advance exactly
+one factor's worth of bytes, so the bit masks repeat. The sieve alternates
+the traversal direction of complete groups between successive factors to
+reuse recently touched cache lines. Big-endian targets mark large factors
+directly in the words.
+
+### Running the ShortyCM base sieve
+
+From `PrimeRust/solution_1`, run just this entry with Cargo or Docker.
+
+```sh
+cargo run --release -p shortycm-base-sieve
+```
+
+```sh
+docker build -t rust-base .
+docker run --rm --entrypoint /app/shortycm-base-sieve rust-base
+```
+
+The default run uses one worker and then the available parallelism if greater
+than one. Each worker completes independent sieves. To select a single run,
+pass the limit and worker count, e.g. `cargo run --release -p shortycm-base-sieve -- 1000000 8`.
+
+### Sample output
+
+Docker on a Core i9-12900KS under WSL. After timing, the program checked
+each worker's final bitmap and found 78,498 primes up to 1,000,000.
+
+```log
+ShortyCM_rust_base;114925;5.000108579;1;algorithm=base,faithful=yes,bits=1
+ShortyCM_rust_base;832074;5.000634462;24;algorithm=base,faithful=yes,bits=1
+```
+
 # Configuration
 
 I've enabled all the optimisation I'm aware of, including:
@@ -221,7 +267,7 @@ I've enabled all the optimisation I'm aware of, including:
 
 Install Rust. It's really easy: https://www.rust-lang.org/learn/get-started. On Linux, it's just `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`; probably the same or similar on Mac. On Windows, just grab the installer from the link.
 
-There is a convenient [run.sh](run.sh) file that runs both implementations. It is also the Docker entrypoint, so it expects the built binaries in the working directory.
+There is a convenient [run.sh](run.sh) file that runs all three implementations. It is also the Docker entrypoint, so it expects the built binaries in the working directory.
 
 Alternately, in the directory containing this README file, 
 - run tests: `cargo test` 
