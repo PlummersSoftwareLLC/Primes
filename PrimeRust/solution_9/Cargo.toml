@@ -1,0 +1,23 @@
+[package]
+name = "rob-p-batched-sieve"
+version = "0.1.0"
+edition = "2021"
+authors = ["rob-p", "CokieMiner"]
+description = "Batched and segmented one-bit sieve for the Primes drag race"
+license = "MIT"
+publish = false
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+allow_attributes_without_reason = "deny"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

@@ -194,33 +194,19 @@ I'm expecting the Apple M1 to do a lot better given it has 16MB of cache, but I 
 
 `cokieminer-base-sieve` is a dependency-free, faithful 1-bit base sieve implemented in pure Rust (edition 2021):
 - **Candidate mapping**: Odds-only candidate mapping where bit `i` represents odd integer `2*i + 1`.
-- **Dense factors** through 127 on Apple Silicon macOS and 181 elsewhere are discovered in order in the leading words of the bitmap. Each factor marks those words immediately. On the remaining words, the code combines four factors per sweep, using 128-word chunks so LLVM can vectorize the updates. The compiler generates masks for every odd stride in range, including composites. No primes are known in advance.
-- **Sparse factors** start at the square and mark eight consecutive odd multiples per group. The first hit assigns each group to a 64 KiB region on Apple Silicon macOS and a 16 KiB region elsewhere. This keeps scattered writes local while allowing the group to finish across a region boundary.
+- **Dense dispatch**: One match arm for every odd stride from 3 through 129, so the code does not encode which of those numbers are prime.
+- **Dense Resetters ($P \le 61$)**: Straightforward word-parallel resetting using compile-time generated word masks, without branch penalties.
+- **Medium Resetters ($63 \le P \le 129$)**: 64-step cyclic unrolling that visits only non-zero words in chunks of 16.
+- **Sparse Resetters ($P > 129$)**: 8-step unrolled byte-level strides using compile-time byte bitmasks matching the prime's modulo-8 period. The bitmap uses a canonical byte order, so the same fast path works on little-endian and big-endian targets. Each sparse factor is cleared immediately when found.
 
 ### Output
 
-Representative five-second runs at 1,000,000 on an AMD EPYC 9V74 Linux VM, using Rust 1.101.0 and `RUSTFLAGS="-C target-cpu=native" cargo build --release --locked -p cokieminer-base-sieve` (median throughput of three runs per thread count):
+Representative result on the development machine (AMD Ryzen AI 7 350, 8 physical cores / 16 logical CPUs, native release build), at the standard race size:
 
 ```log
-CokieMiner_rust_base;51994;5.000149041;1;algorithm=base,faithful=yes,bits=1
-CokieMiner_rust_base;171208;5.000473169;4;algorithm=base,faithful=yes,bits=1
+CokieMiner_rust_base;135706;5.000037;1;algorithm=base,faithful=yes,bits=1
+CokieMiner_rust_base;755788;5.000204;8;algorithm=base,faithful=yes,bits=1
 ```
-
-On an Apple M5 Max running macOS 27.2.1 with Rust 1.95.0 and the same native release flags, these runs gave the median throughput across five trials at each worker count. The Apple Silicon build uses a dense factor limit of 127 and a 64 KiB region.
-
-```log
-CokieMiner_rust_base;158487;5.000023000;1;algorithm=base,faithful=yes,bits=1
-CokieMiner_rust_base;834266;5.000142750;6;algorithm=base,faithful=yes,bits=1
-CokieMiner_rust_base;1695185;5.000281125;18;algorithm=base,faithful=yes,bits=1
-```
-
-The comparison used the unmodified [C++ solution 5](https://github.com/PlummersSoftwareLLC/Primes/blob/210ef9ea39e8314082d9d76701e02e86dfb73fa2/PrimeCPP/solution_5/PrimeCPP_array.cpp) with Apple Clang 21.0.0, native CPU tuning, vectorization, `-O3` and LTO. Both programs ran natively on arm64. Each pair ran sequentially, alternating which program ran first. The gain compares median passes per second at the same worker count.
-
-| Workers | C++ passes/s | Rust passes/s | Rust gain |
-| ---: | ---: | ---: | ---: |
-| 1 | 21,904.68 | 31,697.25 | **44.7%** |
-| 6 | 117,133.09 | 166,848.44 | **42.4%** |
-| 18 | 270,033.80 | 339,017.94 | **25.5%** |
 
 `run.sh` runs the new entry single-threaded and at the physical-core count; the existing `prime-sieve-rust` runs are unchanged. Diagnostics such as the prime count and validation status are written to stderr.
 
