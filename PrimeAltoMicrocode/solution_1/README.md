@@ -18,6 +18,7 @@ You can also [see it work in the browser](https://diegogomezdeck.github.io/Inter
 | [sieve.mu](sieve.mu) | The solution, in microcode: the sieve, the 5 seconds and the count of passes |
 | [run-sieve.cpp](run-sieve.cpp) | Turns the simulated Alto on, waits until the microcode says that it has finished, and prints what it left in memory. It also counts the primes, to check them |
 | [Dockerfile](Dockerfile) | Builds the simulator and the microassembler from source, and with them the ROM and the program |
+| [verify](verify/README.md) | Checks of the microcode and of its ROM that do not use Interim |
 
 ## The implementation
 
@@ -45,6 +46,16 @@ Addresses in octal.
 The microcode of the Alto was open to its users: machines with a writable control store ran the microcode that they loaded, and the [Alto Hardware Manual](http://www.bitsavers.org/pdf/xerox/alto/) describes it. `sieve.mu` was written from that manual and takes nothing from Xerox's own microcode.
 
 The microassembler is new. It is part of Interim, its language is described in [Interim's reference](https://github.com/DiegoGomezDeck/Interim/blob/main/docs/reference.md#microcode-of-our-own), and it uses the names of the manual. It covers what this microcode needs, not yet all the functions of the Alto, but it has nothing about sieves in it: each line of code of `sieve.mu` is one microinstruction, and `.repeat` only copies lines. They are 662 in all, of the 1,024 that fit in the ROM.
+
+### Checked without Interim
+
+The microassembler and the simulator are both new, so the microcode was also checked with tools that are not:
+
+- The ROM runs in [ContrAlto 2](https://github.com/jdersch/Contralto2), with no changes to it. It makes the same two passes and leaves the same sieve, with each of its 500,000 bits right.
+- Mu, Xerox's own microassembler, assembles `sieve.mu` once it is spelled in its language. Its 662 microinstructions do the same as those of the ROM, one by one. The ROM that it makes runs in ContrAlto 2 too.
+- A [listing](verify/listing.txt) has each microinstruction with its fields, to compare with the Alto Hardware Manual.
+
+`verify/verify.sh` repeats all of it, or one check at a time. [Its README](verify/README.md) explains each check, and why ContrAlto 2 takes 0.9 % fewer cycles.
 
 It has not been run on a real Alto.
 
