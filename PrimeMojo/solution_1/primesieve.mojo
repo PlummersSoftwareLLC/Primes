@@ -3,39 +3,39 @@ import std.math
 from std.collections import BitSet
 
 
-trait Runnable(Movable, ImplicitlyDestructible):
-    fn __call__(self: Self, sieve_size: Int) -> Self:
+trait Runnable(Movable, Deinitable):
+    def __call__(self: Self, sieve_size: Int) -> Self:
         ...
 
-    fn run(mut self: Self) -> None:
+    def run(mut self: Self) -> None:
         ...
 
-    fn countPrimes(self: Self) -> Int:
+    def countPrimes(self: Self) -> Int:
         ...
 
-    fn printResults(self: Self, duration: UInt, passes: UInt64) -> None:
+    def printResults(self: Self, duration: Int, passes: UInt64) -> None:
         ...
 
 
 struct bitArray(Movable):
     var array: List[UInt8]
 
-    fn __init__(out self: Self, size: Int):
+    def __init__(out self: Self, size: Int):
         self.array = List[UInt8](length=(size + 7) >> 3, fill=0xFF)
 
     # test to stay consistent with BitSet interface
-    fn test(self, index: Int) -> Bool:
-        byte_index = index >> 3
-        bit_index = index & 7
+    def test(self, index: Int) -> Bool:
+        var byte_index = index >> 3
+        var bit_index = index & 7
         return (self.array.unsafe_get(byte_index) & UInt8(1 << bit_index)) != 0
 
-    fn clear(mut self: Self, index: Int):
-        byte_index = index >> 3
-        bit_index = index & 7
+    def clear(mut self: Self, index: Int):
+        var byte_index = index >> 3
+        var bit_index = index & 7
         self.array.unsafe_get(byte_index) &= UInt8(~(1 << bit_index))
 
-    fn countBits(self) -> Int:
-        count = 0
+    def countBits(self) -> Int:
+        var count = 0
         for byte in self.array:
             count += bin(byte).count("1")
         return count
@@ -46,29 +46,29 @@ struct prime_sieve_1bit(Runnable):
     var bitset_size: Int
     var sieve_size: Int
 
-    fn __init__(out self: Self, sieve_size: Int):
+    def __init__(out self: Self, sieve_size: Int):
         self.bitset_size = (sieve_size + 1) // 2
         self.sieve_size = sieve_size
         self.array = bitArray(self.bitset_size)
 
     # Implement Runnable.__call__ with matching signature
-    fn __call__(self: Self, sieve_size: Int) -> Self:
+    def __call__(self: Self, sieve_size: Int) -> Self:
         return Self(sieve_size)
 
-    fn getBit(self, index: Int) -> Bool:
+    def getBit(self, index: Int) -> Bool:
         if index % 2 == 0:
             return False
         return self.array.test(index // 2)
 
-    fn clearBit(mut self: Self, index: UInt):
+    def clearBit(mut self: Self, index: UInt):
         self.array.clear(Int(index // 2))
 
-    fn countPrimes(self) -> Int:
+    def countPrimes(self) -> Int:
         return self.array.countBits()
 
-    fn run(mut self: Self) -> None:
-        factor = 3
-        q = Int(std.math.sqrt(self.sieve_size))
+    def run(mut self: Self) -> None:
+        var factor = 3
+        var q = Int(std.math.sqrt(self.sieve_size))
 
         while factor <= q:
             for num in range(factor, self.sieve_size):
@@ -81,7 +81,7 @@ struct prime_sieve_1bit(Runnable):
 
             factor += 2
 
-    fn printResults(self: Self, duration: UInt, passes: UInt64) -> None:
+    def printResults(self: Self, duration: Int, passes: UInt64) -> None:
         var final_string = (
             "ELucasCurrie_1bit;{0};{1};1;algorithm=base,faithful=yes,bits=1"
         ).format(passes, round(Float32(duration) / 1_000_000_000), 3)
@@ -93,41 +93,41 @@ struct prime_sieve_8bit(Runnable):
     var sieve_size: Int
     var array: List[UInt8]
 
-    fn __init__(out self: Self, sieve_size: Int):
+    def __init__(out self: Self, sieve_size: Int):
         self.limit = sieve_size >> 1
         self.sieve_size = sieve_size
         self.array = List[UInt8](length=self.limit, fill=0xFF)
 
-    fn __call__(self: Self, sieve_size: Int) -> Self:
+    def __call__(self: Self, sieve_size: Int) -> Self:
         return Self(sieve_size)
 
-    fn countPrimes(self) -> Int:
-        count = 1
+    def countPrimes(self) -> Int:
+        var count = 1
         for i in range(1, self.limit):
             if self.array[i] != 0:
                 count += 1
         return count
 
     @always_inline
-    fn run(mut self: Self) -> None:
+    def run(mut self: Self) -> None:
         var q = Int(std.math.sqrt(self.sieve_size))
         var factor = 3
         while factor <= q:
-            divisor = factor >> 1
+            var divisor = factor >> 1
             while not (self.array.unsafe_get(divisor) != 0 or divisor >= q):
                 divisor += 1
             factor = (divisor << 1) + 1
 
             if factor > q:
                 break
-            start = (factor * factor) >> 1
+            var start = (factor * factor) >> 1
 
             while start < self.limit:
                 self.array.unsafe_get(start) = 0
                 start += factor
             factor += 2
 
-    fn printResults(self: Self, duration: UInt, passes: UInt64) -> None:
+    def printResults(self: Self, duration: Int, passes: UInt64) -> None:
         var final_string = (
             "ELucasCurrie_8bit;{0};{1};1;algorithm=base,faithful=yes,bits=8"
         ).format(passes, round(Float32(duration) / 1_000_000_000), 3)
@@ -138,28 +138,33 @@ struct prime_sieve_1bit_meta[sieve_size: Int](Runnable):
     comptime bitset_size = (Self.sieve_size + 1) // 2
     var array: BitSet[(Self.sieve_size + 1) // 2]
 
-    fn __init__(out self: Self, printable_support: Int):
+    def __init__(out self: Self, printable_support: Int):
         self.array = BitSet[self.bitset_size]()
         for i in range(self.bitset_size):
             self.array.set(i)
 
-    fn __call__(self: Self, runtime_sieve_size: Int) -> Self:
+    def __call__(self: Self, runtime_sieve_size: Int) -> Self:
         return Self(runtime_sieve_size)
 
-    fn getBit(self, index: Int) -> Bool:
+    def getBit(self, index: Int) -> Bool:
         if index % 2 == 0:
             return False
         return self.array.test(index // 2)
 
-    fn clearBit(mut self: Self, index: UInt):
+    def clearBit(mut self: Self, index: UInt):
         self.array.clear(Int(index // 2))
 
-    fn countPrimes(self) -> Int:
-        return len(self.array)
+    def countPrimes(self) -> Int:
+        # len(self.array) is unrolled at compile time for each word of the set,
+        # and Mojo 1.3.0 then does not finish the build for x86-64.
+        var count = 0
+        for i in range(self.bitset_size):
+            count += Int(self.array.test(i))
+        return count
 
-    fn run(mut self: Self):
-        factor = 3
-        q = Int(std.math.sqrt(Self.sieve_size))
+    def run(mut self: Self):
+        var factor = 3
+        var q = Int(std.math.sqrt(Self.sieve_size))
 
         while factor <= q:
             for num in range(factor, Self.sieve_size):
@@ -172,7 +177,7 @@ struct prime_sieve_1bit_meta[sieve_size: Int](Runnable):
 
             factor += 2
 
-    fn printResults(self: Self, duration: UInt, passes: UInt64) -> None:
+    def printResults(self: Self, duration: Int, passes: UInt64) -> None:
         var final_string = (
             "ELucasCurrie_1bit_meta;{0};{1};1;algorithm=base,faithful=no,bits=1"
         ).format(passes, round(Float32(duration) / 1_000_000_000), 3)
@@ -181,42 +186,42 @@ struct prime_sieve_1bit_meta[sieve_size: Int](Runnable):
 
 struct prime_sieve_8bit_meta[sieve_size: Int](Runnable):
     var limit: Int
-    var array: InlineArray[UInt8, (Self.sieve_size >> 1)]
+    var array: Array[UInt8, (Self.sieve_size >> 1)]
 
-    fn __init__(out self: Self, printable_support: Int):
+    def __init__(out self: Self, printable_support: Int):
         self.limit = Self.sieve_size >> 1
-        self.array = InlineArray[UInt8, (Self.sieve_size >> 1)](fill=0xFF)
+        self.array = Array[UInt8, (Self.sieve_size >> 1)](fill=0xFF)
 
-    fn __call__(self: Self, runtime_sieve_size: Int) -> Self:
+    def __call__(self: Self, runtime_sieve_size: Int) -> Self:
         return Self(runtime_sieve_size)
 
-    fn countPrimes(self) -> Int:
-        count = 1
+    def countPrimes(self) -> Int:
+        var count = 1
         for i in range(1, self.limit):
             if self.array[i]:
                 count += 1
         return count
 
     @always_inline
-    fn run(mut self: Self) -> None:
+    def run(mut self: Self) -> None:
         var q = Int(std.math.sqrt(Self.sieve_size))
         var factor = 3
         while factor <= q:
-            divisor = factor >> 1
+            var divisor = factor >> 1
             while not (self.array.unsafe_get(divisor) != 0 or divisor >= q):
                 divisor += 1
             factor = (divisor << 1) + 1
 
             if factor > q:
                 break
-            start = (factor * factor) >> 1
+            var start = (factor * factor) >> 1
 
             while start < self.limit:
                 self.array.unsafe_get(start) = 0
                 start += factor
             factor += 2
 
-    fn printResults(self: Self, duration: UInt, passes: UInt64) -> None:
+    def printResults(self: Self, duration: Int, passes: UInt64) -> None:
         var final_string = (
             "ELucasCurrie_8bit_meta;{0};{1};1;algorithm=base,faithful=no,bits=8"
         ).format(passes, round(Float32(duration) / 1_000_000_000), 3)
@@ -228,14 +233,14 @@ def run_and_time_sieve[
 ](prime_sieve: type, validation_data: Dict[Int, Int] = {}) raises -> None:
     var sieve_size: Int = 1_000_000
     var sieve = prime_sieve(sieve_size)
-    start_time = std.time.monotonic()
-    passes: UInt64 = 0
+    var start_time = std.time.monotonic()
+    var passes: UInt64 = 0
 
     while (std.time.monotonic() - start_time) < 5_000_000_000:
         sieve = prime_sieve(sieve_size)
         sieve.run()
         passes += 1
-    duration = std.time.monotonic() - start_time
+    var duration = std.time.monotonic() - start_time
 
     if sieve.countPrimes() != validation_data[sieve_size]:
         print("Error: invalid result!")
@@ -249,7 +254,7 @@ def run_and_time_sieve[
 
 
 def main() raises -> None:
-    validation_data = {
+    var validation_data = {
         10: 4,
         100: 25,
         1_000: 168,
