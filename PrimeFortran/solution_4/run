@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+cd /app
+
+cpus=$(nproc)
+if [ "$cpus" -gt 256 ]; then
+    cpus=256
+fi
+
+./sieve 5 1000000 1
+if [ "$cpus" -gt 8 ]; then
+    ./sieve 5 1000000 8
+fi
+if [ "$cpus" -gt 1 ]; then
+    ./sieve 5 1000000 "$cpus"
+fi
