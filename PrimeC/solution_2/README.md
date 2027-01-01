@@ -64,23 +64,25 @@ Also, running the sieves in parallel in different threads in an embarrassingly p
 8of30_msubra_extend - Contributed by msubra. An 8-of-30 wheel implementation
 with two additional optimizations over the standard 8-of-30 approach:
 
-1. **Extended pre-sieve**: composites of 7, 11, 13, and 17 are pre-computed
-   as a 17017-byte template (lcm(7,11,13,17)) built inductively. For N=1,000,000
-   this reduces tiling to 2 memcpy calls and eliminates four marking passes per
-   iteration. The presieve is built as part of each sieve instance (inside the
-   timed loop) so each pass owns its own complete state.
+1. **Fused presieve**: the multiples of the wheel primes 7 to 97 are marked with
+   ten periodic masks, each for two or three of those primes. Every mask byte is
+   an expression in its primes, which the compiler evaluates. Each pass ORs the
+   ten masks together in blocks of 256 bytes into its own newly allocated array,
+   so that every byte is written once.
 
-2. **Wide-tile vectorization**: for primes with stride ≤ 143, multiples are
-   marked by building a stride-byte tile and expanding it 32× via doubling
-   memcpy calls. The periodic mask is ORed across the sieve starting at byte
-   zero, in blocks of stride × 32 bytes. This eliminates the scalar prefix
-   and aligns the AVX2 accesses when the bitmap is aligned. The prime itself
-   is then unmarked, since the periodic mask also includes it. An
-   auto-vectorizable loop handles other architectures and unaligned buffers.
-   Larger primes (stride > 143) retain the 8-deep strided scatter from p².
-   The stride is a runtime value — no hardcoded prime enumeration.
-   The aligned small-factor marking and extended cutoff were contributed by
-   bilbs84, who independently developed and benchmarked these optimizations.
+2. **Per-residue marking**: all primes above 97 are found in the sieve. Each has
+   its multiples marked from p² on, by a loop that is specialized for p mod 30.
+   That makes all bit masks constants, and puts the writes in ascending order,
+   so that neighbouring writes often share a cache line. The loop is unrolled
+   over 7 wheel turns, which allows it to leave out the multiples of 7 that the
+   presieve has already marked.
+
+Both were contributed by ssnozenoszka-code. They replace the earlier 17017-byte
+template and the periodic tiles for primes up to 143, the aligned version of which
+was contributed by bilbs84. Leaving out the
+multiples of 7 was done before by CokieMiner in PrimeRust/solution_8. Combining
+short masks for the primes up to 97 in one sweep was done before by ShortyCM, in
+pull request #1129 for that same solution.
 
 Compiled with GCC (uses `#pragma GCC ivdep` for auto-vectorization; Clang uses `#pragma clang loop vectorize(enable)` via the same `VECTORIZE_HINT` macro). Command-line
 interface, `custom_atoll`, and oneshot mode adapted from PrimeCPP/solution_5.
@@ -156,6 +158,24 @@ danielspaangberg_48of210_epar;19032;5.001211;4;algorithm=wheel,faithful=yes,bits
 danielspaangberg_480of2310_epar;19070;5.001330;4;algorithm=wheel,faithful=yes,bits=1
 danielspaangberg_5760of30030_epar;19314;5.001127;4;algorithm=wheel,faithful=yes,bits=1
 ```
+
+### msubra_8of30_extend — fused presieve and per-residue marking
+
+Docker images built from this Dockerfile, before and after the change, on an
+Intel Core i9-14900HX (Docker Engine under WSL 2, GCC 13.3). Medians of three
+alternating five-second runs, in passes per second over all threads.
+
+| Threads | Before | After | Improvement |
+|--------:|-------:|------:|------------:|
+| 1 | 35,336 | 66,082 | +87.0% |
+| 32 | 365,665 | 729,836 | +99.6% |
+
+```text
+msubra_8of30_extend;330425;5.00021;1;algorithm=wheel,faithful=yes,bits=1
+msubra_8of30_extend;3649989;5.00111;32;algorithm=wheel,faithful=yes,bits=1
+```
+
+The sections below precede this change.
 
 ### msubra_8of30_extend — aligned small-factor marking
 

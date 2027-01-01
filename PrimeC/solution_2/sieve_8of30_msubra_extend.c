@@ -79,115 +79,84 @@ static const uint8_t WHEEL30_INDEX[30] = {
     0xFF, 4,    0xFF, 5,    0xFF, 0xFF, 0xFF, 6,
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 7
 };
-// SMASKS_TABLE[WHEEL30_INDEX[p%30]][qi] = bitmask for the qi-th composite class
-// of prime p.  Encodes (1u << WHEEL30_INDEX[(p%30 * WHEEL30_RESIDUE[qi]) % 30])
-// for all 8 prime residues x 8 qi values (64 bytes = one cache line).
-// Rows indexed by WHEEL30_INDEX[p_mod30] (0..7 for {1,7,11,13,17,19,23,29}).
-static const uint8_t SMASKS_TABLE[8][8] = {
-    /* p%30= 1 */ {0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80},
-    /* p%30= 7 */ {0x02,0x20,0x10,0x01,0x80,0x08,0x04,0x40},
-    /* p%30=11 */ {0x04,0x10,0x01,0x40,0x02,0x80,0x08,0x20},
-    /* p%30=13 */ {0x08,0x01,0x40,0x20,0x04,0x02,0x80,0x10},
-    /* p%30=17 */ {0x10,0x80,0x02,0x04,0x20,0x40,0x01,0x08},
-    /* p%30=19 */ {0x20,0x08,0x80,0x02,0x40,0x01,0x10,0x04},
-    /* p%30=23 */ {0x40,0x04,0x08,0x80,0x01,0x10,0x20,0x02},
-    /* p%30=29 */ {0x80,0x40,0x20,0x10,0x08,0x04,0x02,0x01},
+// Flag of n within its byte, as a constant expression. n must be coprime to 30.
+#define WHEEL30_FLAG(n) ((uint8_t)(1u << \
+    ((n) % 30 ==  1 ? 0 : (n) % 30 ==  7 ? 1 : (n) % 30 == 11 ? 2 : (n) % 30 == 13 ? 3 : \
+     (n) % 30 == 17 ? 4 : (n) % 30 == 19 ? 5 : (n) % 30 == 23 ? 6 : 7)))
+
+// ---------------------------------------------------------------------------
+// Presieve masks for the wheel primes 7 to 97.
+//
+// Divisibility by a set of primes repeats after product(primes) bytes. The 22
+// primes are split over ten masks, each with a period below 3600 bytes, so that
+// ORing ten vectors clears the multiples of all of them.
+//
+// Every byte below is an expression in the primes of its mask, which the
+// compiler evaluates. Each mask continues for at least PRESIEVE_BLOCK bytes past
+// its period, so a block can be read from any offset within the period.
+// ---------------------------------------------------------------------------
+#define PRESIEVE_BLOCK 256
+
+// DIV2/DIV3: is n a multiple of one of the primes of the mask?
+#define DIV2(n, p, q)    (!((n) % p) | !((n) % q))
+#define DIV3(n, p, q, r) (!((n) % p) | !((n) % q) | !((n) % r))
+#define MASK_BYTE(DIV, i, ...) (uint8_t)( \
+    DIV(30*i+ 1, __VA_ARGS__) << 0 | DIV(30*i+ 7, __VA_ARGS__) << 1 | \
+    DIV(30*i+11, __VA_ARGS__) << 2 | DIV(30*i+13, __VA_ARGS__) << 3 | \
+    DIV(30*i+17, __VA_ARGS__) << 4 | DIV(30*i+19, __VA_ARGS__) << 5 | \
+    DIV(30*i+23, __VA_ARGS__) << 6 | DIV(30*i+29, __VA_ARGS__) << 7),
+
+// Repeat M for 16 and 256 consecutive indexes, by appending hex digits.
+#define REPEAT16(M, h) \
+    M(h##0) M(h##1) M(h##2) M(h##3) M(h##4) M(h##5) M(h##6) M(h##7) \
+    M(h##8) M(h##9) M(h##A) M(h##B) M(h##C) M(h##D) M(h##E) M(h##F)
+#define REPEAT256(M, h) \
+    REPEAT16(M, h##0) REPEAT16(M, h##1) REPEAT16(M, h##2) REPEAT16(M, h##3) \
+    REPEAT16(M, h##4) REPEAT16(M, h##5) REPEAT16(M, h##6) REPEAT16(M, h##7) \
+    REPEAT16(M, h##8) REPEAT16(M, h##9) REPEAT16(M, h##A) REPEAT16(M, h##B) \
+    REPEAT16(M, h##C) REPEAT16(M, h##D) REPEAT16(M, h##E) REPEAT16(M, h##F)
+#define REPEAT2816(M) \
+    REPEAT256(M, 0x0) REPEAT256(M, 0x1) REPEAT256(M, 0x2) REPEAT256(M, 0x3) \
+    REPEAT256(M, 0x4) REPEAT256(M, 0x5) REPEAT256(M, 0x6) REPEAT256(M, 0x7) \
+    REPEAT256(M, 0x8) REPEAT256(M, 0x9) REPEAT256(M, 0xA)
+#define REPEAT3072(M) REPEAT2816(M) REPEAT256(M, 0xB)
+#define REPEAT3328(M) REPEAT3072(M) REPEAT256(M, 0xC)
+#define REPEAT3584(M) REPEAT3328(M) REPEAT256(M, 0xD)
+#define REPEAT3840(M) REPEAT3584(M) REPEAT256(M, 0xE)
+#define REPEAT4096(M) REPEAT3840(M) REPEAT256(M, 0xF)
+
+#define MASK_A(i) MASK_BYTE(DIV3, i,  7, 17, 23)
+#define MASK_B(i) MASK_BYTE(DIV3, i, 11, 13, 19)
+#define MASK_C(i) MASK_BYTE(DIV2, i, 29, 97)
+#define MASK_D(i) MASK_BYTE(DIV2, i, 31, 89)
+#define MASK_E(i) MASK_BYTE(DIV2, i, 37, 83)
+#define MASK_F(i) MASK_BYTE(DIV2, i, 41, 79)
+#define MASK_G(i) MASK_BYTE(DIV2, i, 43, 73)
+#define MASK_H(i) MASK_BYTE(DIV2, i, 47, 71)
+#define MASK_I(i) MASK_BYTE(DIV2, i, 53, 67)
+#define MASK_J(i) MASK_BYTE(DIV2, i, 59, 61)
+
+static const struct {
+    alignas(64) uint8_t a[3072], b[3072], c[3072], d[3072], e[3328],
+                        f[3584], g[3584], h[3840], i[3840], j[4096];
+} PRESIEVE = {
+    { REPEAT3072(MASK_A) }, { REPEAT3072(MASK_B) }, { REPEAT3072(MASK_C) },
+    { REPEAT3072(MASK_D) }, { REPEAT3328(MASK_E) }, { REPEAT3584(MASK_F) },
+    { REPEAT3584(MASK_G) }, { REPEAT3840(MASK_H) }, { REPEAT3840(MASK_I) },
+    { REPEAT4096(MASK_J) },
 };
 
-// ---------------------------------------------------------------------------
-// Extended pre-sieve template: composites of 7, 11, 13, and 17 pre-marked.
-//
-// Mathematical basis — inductive extension:
-//   Base period:     lcm(7,11,13)     =  1001 bytes  (marks composites of {7,11,13})
-//   Extended period: lcm(7,11,13,17)  = 17017 bytes  (= 17 x 1001)
-//
-// The 17017-byte template is built by:
-//   Step 1: compute the 1001-byte base pattern for {7,11,13}
-//   Step 2: tile it 17 times  ->  17017-byte buffer
-//   Step 3: OR in prime 17's composites over the full 17017 bytes
-//
-// This function is called inside prime_sieve_init, which runs inside the
-// timed loop, so the presieve is part of each sieve instance's own state.
-//
-// Implementation: for each presieve prime p, compute the p-byte periodic
-// pattern of which wheel bits are divisible by p.  Tile it to 17017 bytes
-// (= lcm(7,11,13,17)/30) using O(log(17017/p)) doubling memcpy calls, then
-// OR into buf in one sequential vectorizable pass.  Sequential access lets
-// clang emit wide SIMD OR instructions instead of scalar scatter stores.
-// ---------------------------------------------------------------------------
-static void build_presieve(uint8_t* buf)
-{
-    // Prime 7: tile directly into buf, avoiding the memset + first OR pass.
-    {
-        uint8_t base7[7] = {0};
-        for (int j = 0; j < 8; j++) {
-            const uint8_t mask = (uint8_t)(1u << j);
-            uint64_t n = WHEEL30_RESIDUE[j];
-            while (n % 7 != 0) n += 30;
-            base7[(size_t)(n / 30) % 7] |= mask;
-        }
-        memcpy(buf, base7, 7);
-        size_t filled = 7;
-        while (filled * 2 <= 17017) {
-            memcpy(buf + filled, buf, filled);
-            filled *= 2;
-        }
-        if (filled < 17017)
-            memcpy(buf + filled, buf, 17017 - filled);
-    }
-
-    // Primes 11 and 13 combined: period = lcm(11,13) = 143, OR into buf.
-    // 17017 / 143 = 119 exactly.
-    uint8_t temp[17017];
-    {
-        uint8_t base143[143] = {0};
-        for (int j = 0; j < 8; j++) {
-            const uint8_t mask = (uint8_t)(1u << j);
-            uint64_t n = WHEEL30_RESIDUE[j];
-            while (n % 11 != 0) n += 30;
-            for (size_t pos = (size_t)(n / 30) % 143; pos < 143; pos += 11)
-                base143[pos] |= mask;
-            n = WHEEL30_RESIDUE[j];
-            while (n % 13 != 0) n += 30;
-            for (size_t pos = (size_t)(n / 30) % 143; pos < 143; pos += 13)
-                base143[pos] |= mask;
-        }
-        memcpy(temp, base143, 143);
-        size_t filled = 143;
-        while (filled * 2 <= 17017) {
-            memcpy(temp + filled, temp, filled);
-            filled *= 2;
-        }
-        if (filled < 17017)
-            memcpy(temp + filled, temp, 17017 - filled);
-        VECTORIZE_HINT
-        for (size_t j = 0; j < 17017; j++)
-            buf[j] |= temp[j];
-    }
-
-    // Prime 17: period = 17, one OR pass.
-    {
-        uint8_t base17[17] = {0};
-        for (int j = 0; j < 8; j++) {
-            const uint8_t mask = (uint8_t)(1u << j);
-            uint64_t n = WHEEL30_RESIDUE[j];
-            while (n % 17 != 0) n += 30;
-            base17[(size_t)(n / 30) % 17] |= mask;
-        }
-        memcpy(temp, base17, 17);
-        size_t filled = 17;
-        while (filled * 2 <= 17017) {
-            memcpy(temp + filled, temp, filled);
-            filled *= 2;
-        }
-        if (filled < 17017)
-            memcpy(temp + filled, temp, 17017 - filled);
-        VECTORIZE_HINT
-        for (size_t j = 0; j < 17017; j++)
-            buf[j] |= temp[j];
-    }
-    // n=1 (bit 0 of byte 0) is handled by dst[0]=0x01 in bitarray_reinit.
-}
+#define PRESIEVE_MASKS 10
+static const struct { const uint8_t* mask; size_t period; } PRESIEVE_MASK[PRESIEVE_MASKS] = {
+    { PRESIEVE.a,  7*17*23 }, { PRESIEVE.b, 11*13*19 }, { PRESIEVE.c, 29*97 }, { PRESIEVE.d, 31*89 },
+    { PRESIEVE.e, 37*83 },    { PRESIEVE.f, 41*79 },    { PRESIEVE.g, 43*73 }, { PRESIEVE.h, 47*71 },
+    { PRESIEVE.i, 53*67 },    { PRESIEVE.j, 59*61 },
+};
+#define CHECK_MASK(m, period) \
+    _Static_assert(sizeof PRESIEVE.m >= (period) + PRESIEVE_BLOCK, "mask " #m " is too short")
+CHECK_MASK(a,  7*17*23); CHECK_MASK(b, 11*13*19); CHECK_MASK(c, 29*97); CHECK_MASK(d, 31*89);
+CHECK_MASK(e, 37*83);    CHECK_MASK(f, 41*79);    CHECK_MASK(g, 43*73); CHECK_MASK(h, 47*71);
+CHECK_MASK(i, 53*67);    CHECK_MASK(j, 59*61);
 
 // ---------------------------------------------------------------------------
 // BitArray
@@ -205,7 +174,8 @@ typedef struct {
     AllocationKind allocationKind;
 } BitArray;
 
-// Wheel-30: 1 byte per 30 numbers; +2 for alignment safety.
+// Wheel-30: 1 byte per 30 numbers, and one spare byte for the last turn of
+// mark_multiples_wheel30.
 static inline size_t ba_storage_size(size_t n) {
     return n / 30 + 2;
 }
@@ -234,26 +204,58 @@ static void bitarray_init(BitArray* ba, size_t size)
         ba->allocationKind  = ALLOC_NEW_ARRAY;
     }
 #endif
-    // No memset here: bitarray_reinit overwrites every byte with the presieve
-    // template, making a prior zero-fill redundant.
+    // No memset here: bitarray_presieve writes every byte.
 }
 
-// Tile the 17017-byte pre-sieve template across the array.
-// Restores dst[0]=0x01 so n=7,11,13,17 are prime candidates; n=1 is composite.
-static inline void bitarray_reinit(BitArray* ba, const uint8_t* presieve)
+// Write one block: the union of the ten masks, each from its current position.
+static inline void ATTR_ALWAYS_INLINE presieve_block(uint8_t* PRIMEC_RESTRICT dst,
+                                                     const uint8_t* const m[PRESIEVE_MASKS])
 {
-    uint8_t* PRIMEC_RESTRICT dst = ba->array;
-    const size_t total = ba->byteSize;
+    const uint8_t *a = m[0], *b = m[1], *c = m[2], *d = m[3], *e = m[4],
+                  *f = m[5], *g = m[6], *h = m[7], *i = m[8], *j = m[9];
+    VECTORIZE_HINT
+    for (size_t k = 0; k < PRESIEVE_BLOCK; k++)
+        dst[k] = a[k] | b[k] | c[k] | d[k] | e[k] | f[k] | g[k] | h[k] | i[k] | j[k];
+}
+
+// Initialize the array with the multiples of 7 to 97 marked. Each byte is
+// written once. Every pass does this again, for its own newly allocated array.
+static void bitarray_presieve(BitArray* ba)
+{
+    uint8_t* const dst   = ba->array;
+    const size_t   total = ba->byteSize;
+    const uint8_t* m[PRESIEVE_MASKS];
+    for (int k = 0; k < PRESIEVE_MASKS; k++)
+        m[k] = PRESIEVE_MASK[k].mask;
+
     size_t pos = 0;
-    while (pos + 17017 <= total) {
-        memcpy(dst + pos, presieve, 17017);
-        pos += 17017;
+    for (; total - pos >= PRESIEVE_BLOCK; pos += PRESIEVE_BLOCK) {
+        presieve_block(dst + pos, m);
+        for (int k = 0; k < PRESIEVE_MASKS; k++) {
+            m[k] += PRESIEVE_BLOCK;
+            if (m[k] >= PRESIEVE_MASK[k].mask + PRESIEVE_MASK[k].period)
+                m[k] -= PRESIEVE_MASK[k].period;
+        }
     }
-    if (pos < total)
-        memcpy(dst + pos, presieve, total - pos);
-    // Byte 0 has bits set for n=7,11,13,17 (marked as composites for tiling
-    // correctness) — restore them as prime candidates; keep only n=1 composite.
-    dst[0] = 0x01;
+    if (pos < total) {
+        uint8_t tail[PRESIEVE_BLOCK];
+        presieve_block(tail, m);
+        memcpy(dst + pos, tail, total - pos);
+    }
+
+    // The masks also mark the primes 7 to 97 themselves: clear those flags.
+    // n=1 (bit 0 of byte 0) is not a prime.
+#define F(n) WHEEL30_FLAG(n)
+    static const uint8_t own_flags[97 / 30 + 1] = {
+        F(7)  | F(11) | F(13) | F(17) | F(19) | F(23) | F(29),
+        F(31) | F(37) | F(41) | F(43) | F(47) | F(53) | F(59),
+        F(61) | F(67) | F(71) | F(73) | F(79) | F(83) | F(89),
+        F(97),
+    };
+    for (size_t k = 0; k < sizeof own_flags && k < total; k++)
+        dst[k] &= (uint8_t)~own_flags[k];
+    dst[0] |= F(1);
+#undef F
 }
 
 static void bitarray_destroy(BitArray* ba)
@@ -284,114 +286,69 @@ static inline bool ATTR_ALWAYS_INLINE bitarray_get(const BitArray* ba, size_t n)
 // ---------------------------------------------------------------------------
 // mark_multiples_wheel30
 //
-// For small primes (stride <= 143): builds a stride-byte periodic tile,
-// expands it 32x, then ORs from byte zero in stride*32-byte blocks.
-// Starting at byte zero keeps the vector accesses aligned and eliminates
-// the scalar prefix. The prime itself is restored afterwards.
-// For large primes (stride > 143): 8-deep strided scatter from p^2.
-// Small-factor marking improvements contributed by bilbs84.
+// Marks the multiples p*m of p = 30*g + s, for every m from p's own group of 30
+// on that is coprime to 2, 3, 5 and 7. With m = 30*t + r:
+//
+//   byte: floor(p*m / 30) = t*p + r*g + floor(r*s / 30)
+//   flag: the one for r*s mod 30
+//
+// A "turn" is the group of multiples that share t. The next turn is p bytes
+// further on. Three things keep a turn cheap:
+//
+//  - s is a compile-time constant, so each flag and the floor() are as well.
+//  - r ascends, so the writes do too. Neighbouring ones are often in the same
+//    cache line, and recent cores can complete two of those per cycle.
+//  - Multiples of 7 are marked by the presieve. Which r they have repeats every
+//    7 turns, so those writes are left out of a cycle of 7 unrolled turns.
 // ---------------------------------------------------------------------------
-static void mark_multiples_wheel30(uint8_t* PRIMEC_RESTRICT arr,
-                                    size_t byteCount, uint64_t p)
+#define MARK(t, r) \
+    if ((30 * (t) + (r)) % 7 != 0) \
+        pos[g##r + (r) * s / 30] |= WHEEL30_FLAG((r) * s);
+#define TURN(t) \
+    case t: \
+        if (UNLIKELY(pos > last_full)) break; \
+        MARK(t, 1) MARK(t, 7) MARK(t, 11) MARK(t, 13) \
+        MARK(t, 17) MARK(t, 19) MARK(t, 23) MARK(t, 29) \
+        pos += p;
+#define NEXT __attribute__((fallthrough));
+// The last turn may run past the end. Those writes go to the spare byte.
+#define MARK_LAST(r) { \
+    size_t k = offset + g##r + (r) * s / 30; \
+    k = k < spare ? k : spare; \
+    arr[k] |= WHEEL30_FLAG((r) * s); }
+
+static inline void ATTR_ALWAYS_INLINE mark_class(uint8_t* PRIMEC_RESTRICT arr, size_t spare,
+                                                 size_t g, const unsigned s)
 {
-    const uint32_t p32     = (uint32_t)p;
-    const uint32_t p_mod30 = p32 % 30u;
-    const size_t   stride  = (size_t)p;
-    const uint8_t* smask_row = SMASKS_TABLE[WHEEL30_INDEX[p_mod30]];
+    const size_t p  = 30 * g + s;
+    const size_t g1 = g, g7 = 7*g, g11 = 11*g, g13 = 13*g, g17 = 17*g, g19 = 19*g, g23 = 23*g, g29 = 29*g;
+    uint8_t*             pos       = arr + g * p;      // the turn that contains p*p
+    const uint8_t* const last_full = arr + spare - p;  // p*p is in the array, so spare > p
 
-    if (stride <= 143) {
-        const size_t blk = stride * 32;
-        alignas(32) uint8_t wide_tile[143 * 32];
-        memset(wide_tile, 0, stride);
-        for (int qi = 0; qi < 8; qi++) {
-            const size_t tile_off = (size_t)(p32 * (uint32_t)WHEEL30_RESIDUE[qi] / 30u);
-            wide_tile[tile_off] |= smask_row[qi];
+    switch (g % 7) {
+        for (;;) {
+            TURN(0) NEXT TURN(1) NEXT TURN(2) NEXT TURN(3) NEXT TURN(4) NEXT TURN(5) NEXT TURN(6)
         }
-
-        // Repeat the mask 32 times by doubling. Every block is a multiple
-        // of 32 bytes and begins at the same phase of the prime's period.
-        for (size_t filled = stride; filled < blk; filled *= 2)
-            memcpy(wide_tile + filled, wide_tile, filled);
-
-        size_t pos = 0;
-#if defined(PRIMEC_VECTOR_AVX2)
-        // bitarray_init normally provides 64-byte alignment, but its malloc
-        // fallback need not do so. Use aligned SIMD only when it is safe.
-        if ((uintptr_t)arr % 32 == 0) {
-            for (; pos + blk <= byteCount; pos += blk) {
-                for (size_t j = 0; j < blk; j += 32) {
-                    __m256i a = _mm256_load_si256((const __m256i*)(arr + pos + j));
-                    __m256i m = _mm256_load_si256((const __m256i*)(wide_tile + j));
-                    _mm256_store_si256((__m256i*)(arr + pos + j), _mm256_or_si256(a, m));
-                }
-            }
-        } else
-#endif
-        {
-            // Portable path, also safe for an unaligned allocation.
-            for (; pos + blk <= byteCount; pos += blk) {
-                VECTORIZE_HINT
-                for (size_t j = 0; j < blk; j++)
-                    arr[pos + j] |= wide_tile[j];
-            }
-        }
-
-        const size_t tail = byteCount - pos;
-        VECTORIZE_HINT
-        for (size_t j = 0; j < tail; j++)
-            arr[pos + j] |= wide_tile[j];
-
-        // The full periodic mask marks p as well as its composite multiples.
-        // No other prime can be divisible by p.
-        arr[p / 30] &= (uint8_t)~(1u << WHEEL30_INDEX[p_mod30]);
-        return;
     }
 
-    size_t  first_bytes[8];
-    uint8_t smasks[8];
-    bool    any_valid = false;
+    const size_t offset = (size_t)(pos - arr);
+    MARK_LAST(1)  MARK_LAST(7)  MARK_LAST(11) MARK_LAST(13)
+    MARK_LAST(17) MARK_LAST(19) MARK_LAST(23) MARK_LAST(29)
+}
 
-    for (int qi = 0; qi < 8; qi++) {
-        const uint32_t r_q = WHEEL30_RESIDUE[qi];
-        smasks[qi]         = smask_row[qi];
-
-        uint64_t q_start;
-        if (r_q >= p_mod30)
-            q_start = p - p_mod30 + r_q;
-        else
-            q_start = p - p_mod30 + 30 + r_q;
-
-        first_bytes[qi] = (size_t)((p * q_start) / 30);
-        if (first_bytes[qi] >= byteCount) {
-            smasks[qi]      = 0;
-            first_bytes[qi] = byteCount;
-            continue;
-        }
-        any_valid = true;
-    }
-
-    if (!any_valid) return;
-
-    // Large p: 8-deep strided scatter
-    for (int qi = 0; qi < 8; qi++) {
-        if (smasks[qi] == 0) continue;
-        const uint8_t mask = smasks[qi];
-        size_t pos = first_bytes[qi];
-        if (byteCount >= stride * 7) {
-            const size_t end8 = byteCount - stride * 7;
-            while (pos < end8) {
-                arr[pos]            |= mask;
-                arr[pos + stride]   |= mask;
-                arr[pos + stride*2] |= mask;
-                arr[pos + stride*3] |= mask;
-                arr[pos + stride*4] |= mask;
-                arr[pos + stride*5] |= mask;
-                arr[pos + stride*6] |= mask;
-                arr[pos + stride*7] |= mask;
-                pos += stride * 8;
-            }
-        }
-        while (pos < byteCount) { arr[pos] |= mask; pos += stride; }
+// arr[spare] is the byte after the last one with flags.
+static inline void mark_multiples_wheel30(uint8_t* PRIMEC_RESTRICT arr, size_t spare,
+                                          size_t g, int residue_index)
+{
+    switch (residue_index) {
+        case 0:  mark_class(arr, spare, g,  1); break;
+        case 1:  mark_class(arr, spare, g,  7); break;
+        case 2:  mark_class(arr, spare, g, 11); break;
+        case 3:  mark_class(arr, spare, g, 13); break;
+        case 4:  mark_class(arr, spare, g, 17); break;
+        case 5:  mark_class(arr, spare, g, 19); break;
+        case 6:  mark_class(arr, spare, g, 23); break;
+        default: mark_class(arr, spare, g, 29); break;
     }
 }
 
@@ -400,13 +357,11 @@ static void mark_multiples_wheel30(uint8_t* PRIMEC_RESTRICT arr,
 // ---------------------------------------------------------------------------
 typedef struct {
     BitArray bits;
-    uint8_t  presieve[17017];  // built per instance inside the timed loop
 } prime_sieve;
 
 static void prime_sieve_init(prime_sieve* ps, uint64_t n) {
-    build_presieve(ps->presieve);       // part of this sieve instance's state
     bitarray_init(&ps->bits, (size_t)n);
-    bitarray_reinit(&ps->bits, ps->presieve);
+    bitarray_presieve(&ps->bits);
 }
 static void prime_sieve_destroy(prime_sieve* ps) {
     bitarray_destroy(&ps->bits);
@@ -417,21 +372,22 @@ static void prime_sieve_run(prime_sieve* ps)
     const uint64_t limit   = ps->bits.logicalSize;
     const uint64_t q       = (uint64_t)sqrt((double)limit);
     uint8_t* PRIMEC_RESTRICT arr = ps->bits.array;
-    const size_t byteCount = ps->bits.byteSize;
+    const size_t spare     = ps->bits.byteSize - 1;
     const size_t qByte     = (size_t)(q / 30);
 
-    for (size_t byte_i = 0; byte_i <= qByte; byte_i++) {
+    // The presieve covers the primes up to 97. Find all others in the sieve.
+    for (size_t byte_i = 97 / 30; byte_i <= qByte; byte_i++) {
         uint8_t primes = (uint8_t)(~arr[byte_i]);   // 1-bits = prime candidates
+        if (byte_i == 97 / 30)
+            primes &= (uint8_t)~WHEEL30_FLAG(97);
         while (primes) {
             int bit_j  = __builtin_ctz((unsigned)primes);
             primes    &= (uint8_t)(primes - 1);      // clear lowest set bit
 
             uint64_t p = (uint64_t)30 * byte_i + WHEEL30_RESIDUE[bit_j];
-            if (UNLIKELY(p < 7)) continue;           // safety: n=1 is marked composite
-            if (p <= 17) continue;                   // 7,11,13,17 already pre-sieved
             if (p > q) return;
 
-            mark_multiples_wheel30(arr, byteCount, p);
+            mark_multiples_wheel30(arr, spare, byte_i, bit_j);
         }
     }
 }
