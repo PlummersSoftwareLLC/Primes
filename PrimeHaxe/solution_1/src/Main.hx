@@ -51,8 +51,8 @@ class PrimeSieve {
 
             var num = factor * 3;
             while (num < sieveSize) {
-                num += factor * 2;
                 clearBit(num);
+                num += factor * 2;
             }
             factor += 2;
         }
