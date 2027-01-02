@@ -44,11 +44,18 @@ How the marking works:
 - One bit per odd number in a `byte[]`. A set bit means composite.
 - The next factor is found by testing the bits in order, up to the square root.
 - Marking starts at `factor * factor`. Which loop does it depends on the factor:
-  - **up to 95:** the pattern of multiples repeats every `factor` vectors and is OR-ed in, one vector per store. The
-    pattern is built when the sieve finds the factor, in every pass, by marking 64 multiples and copying the rest;
-    nothing is kept between passes. The vectors are the widest the hardware accelerates: 512-bit with AVX-512, 256-bit with AVX2,
-    128-bit on arm64. With no vectors at all these factors use the word loop.
-  - **up to 129:** the same with 64-bit words. Each word is read once, gets its bits, and is written once.
+  - **3 to 61, and up to 95 without AVX-512:** the pattern of multiples repeats every `factor` vectors and is OR-ed
+    in, one vector per store. The pattern is built when the sieve finds the factor, in every pass, by marking 64
+    multiples and copying the rest; nothing is kept between passes. The vectors are the widest the hardware
+    accelerates: 512-bit with AVX-512, 256-bit with AVX2, 128-bit on arm64. With no vectors at all these factors
+    use the word loop.
+  - **67 to 173, with AVX-512:** also one vector per store, but no pattern is built. A 64-bit
+    lane holds at most one multiple of such a factor, so each vector's mask is 1 shifted left, per lane, by the
+    distance to the next multiple; a distance of 64 or more leaves the lane empty. From one vector to the next
+    every distance drops by 512 modulo the factor. The segmented entry keeps the stored pattern for as many
+    of these as its pattern buffer holds, which is up to 97, and computes the masks from 101 on.
+  - **the rest up to 129:** 64-bit words. Each word is read once, gets its bits, and is written once. With AVX-512
+    no factor is left for this loop.
   - **above that:** the "extreme" loop, single-bit ORs with fixed masks and offsets, sixteen per round.
 - The word and "extreme" loops are 96 generated methods in `Markers.Generated.cs`, which is checked in.
   `tools/GenMarkers.cs` wrote it and is kept for reference. The build does not run it.
@@ -77,13 +84,13 @@ dotnet run --file tools/GenMarkers.cs -- Markers.Generated.cs
 Output on a Ryzen 9 9950X, Windows 11, .NET 10, in Docker, one run:
 
 ```
-italytoast-dense-and-sparse;23839;5.00004;1;algorithm=base,faithful=yes,bits=1
-italytoast-stride8;28293;5.00009;1;algorithm=base,faithful=yes,bits=1
-italytoast-stride8-blocks16k;46860;5.00006;1;algorithm=base,faithful=yes,bits=1
-italytoast-stride8-blocks32k;47588;5.00006;1;algorithm=base,faithful=yes,bits=1
-italytoast-stride8-blocks64k;42517;5.00011;1;algorithm=base,faithful=yes,bits=1
-pbednarcik-hybrid;133768;5.00003;1;algorithm=base,faithful=yes,bits=1
-pbednarcik-hybrid-segmented;172979;5;1;algorithm=other,faithful=yes,bits=1
+italytoast-dense-and-sparse;23992;5.00013;1;algorithm=base,faithful=yes,bits=1
+italytoast-stride8;28342;5.00009;1;algorithm=base,faithful=yes,bits=1
+italytoast-stride8-blocks16k;46692;5.00007;1;algorithm=base,faithful=yes,bits=1
+italytoast-stride8-blocks32k;47473;5.00001;1;algorithm=base,faithful=yes,bits=1
+italytoast-stride8-blocks64k;42173;5.00011;1;algorithm=base,faithful=yes,bits=1
+pbednarcik-hybrid;156681;5.00001;1;algorithm=base,faithful=yes,bits=1
+pbednarcik-hybrid-segmented;189677;5.00002;1;algorithm=other,faithful=yes,bits=1
 ```
 
 Credits for these entries:
