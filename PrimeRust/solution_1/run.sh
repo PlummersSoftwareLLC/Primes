@@ -40,3 +40,6 @@ fi
 if [ "$PHYSICAL_CORES" -gt 1 ]; then
     ./cokieminer-base-sieve --threads "$PHYSICAL_CORES"
 fi
+
+# The ShortyCM base sieve runs with one worker, then with the available parallelism.
+./shortycm-base-sieve

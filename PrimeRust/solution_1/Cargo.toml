@@ -3,6 +3,7 @@ members = [
     "prime-sieve-rust",
     "helper-macros",
     "cokieminer-base-sieve",
+    "shortycm-base-sieve",
 ]
 
 [profile.release]
