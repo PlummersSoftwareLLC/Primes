@@ -158,6 +158,99 @@ CHECK_MASK(a,  7*17*23); CHECK_MASK(b, 11*13*19); CHECK_MASK(c, 29*97); CHECK_MA
 CHECK_MASK(e, 37*83);    CHECK_MASK(f, 41*79);    CHECK_MASK(g, 43*73); CHECK_MASK(h, 47*71);
 CHECK_MASK(i, 53*67);    CHECK_MASK(j, 59*61);
 
+// The presieve marks the multiples of all primes from 7 to PRESIEVE_MAX.
+#ifndef __aarch64__
+#define PRESIEVE_MAX 97
+#else
+// ---------------------------------------------------------------------------
+// Run-time patterns for the primes from 101 to PRESIEVE_MAX (aarch64 only)
+//
+// Single writes cost the Arm Cortex-X925 more than they cost recent x86 cores,
+// so there it pays to go on with patterns beyond the known primes. These primes
+// are not known in advance: every pass finds them with the masks above, and
+// builds their patterns again in its own memory.
+//
+// The multiples of p repeat every p bytes. Like the masks, a pattern continues
+// for one block past its period. 227 gives 24 patterns, which is two full groups
+// of PATTERN_GROUP. With this many patterns, longer blocks than those of the
+// masks are faster. Both values were chosen by measurement on a Cortex-X925.
+// ---------------------------------------------------------------------------
+#define PRESIEVE_MAX  227
+#define PATTERN_BLOCK 1024
+#define PATTERN_GROUP 12
+// Room for the patterns, in whole groups. Of 30 numbers, 8 can be primes.
+#define MAX_PATTERNS  ((((PRESIEVE_MAX / 30 - 2) * 8) / PATTERN_GROUP + 1) * PATTERN_GROUP)
+
+// The masks cover the primes below 101, so they find primes below 101 * 101.
+_Static_assert(PRESIEVE_MAX > 97 && PRESIEVE_MAX < 101 * 101, "bad PRESIEVE_MAX");
+
+typedef struct {
+    int            count;
+    uint32_t       prime[MAX_PATTERNS];
+    const uint8_t* pos[MAX_PATTERNS];   // where the next block reads
+    uint8_t        data[MAX_PATTERNS][PRESIEVE_MAX + PATTERN_BLOCK];
+} RuntimePatterns;
+
+// Find the primes from 101 to PRESIEVE_MAX that are at most root, and build a
+// pattern for each of them.
+static void patterns_init(RuntimePatterns* rp, size_t root)
+{
+    rp->count = 0;
+    for (size_t i = 101 / 30; i <= PRESIEVE_MAX / 30; i++) {
+        uint8_t marked = 0;
+        for (int k = 0; k < PRESIEVE_MASKS; k++)
+            marked |= PRESIEVE_MASK[k].mask[i];   // also marks 97 itself
+        for (uint8_t c = (uint8_t)~marked; c; c &= (uint8_t)(c - 1)) {
+            const size_t p = 30 * i + WHEEL30_RESIDUE[__builtin_ctz(c)];
+            if (p > PRESIEVE_MAX || p > root) return;
+
+            uint8_t* const data = rp->data[rp->count];
+            memset(data, 0, p);
+            for (int j = 0; j < 8; j++) {
+                const size_t multiple = p * WHEEL30_RESIDUE[j];
+                data[multiple / 30] |= WHEEL30_FLAG(multiple);
+            }
+            // Repeat the period until a whole extra block is covered.
+            for (size_t have = p; have < p + PATTERN_BLOCK; ) {
+                const size_t left = p + PATTERN_BLOCK - have;
+                const size_t n    = have < left ? have : left;
+                memcpy(data + have, data, n);
+                have += n;
+            }
+            rp->prime[rp->count] = (uint32_t)p;
+            rp->pos[rp->count++] = data;
+        }
+    }
+}
+
+// Add all patterns to one block of length bytes, and move each of them on.
+static inline void ATTR_ALWAYS_INLINE patterns_block(uint8_t* PRIMEC_RESTRICT dst,
+                                                     RuntimePatterns* rp, size_t length)
+{
+    int i = 0;
+    for (; i + PATTERN_GROUP <= rp->count; i += PATTERN_GROUP) {
+        const uint8_t* const* const m = rp->pos + i;
+        const uint8_t *a = m[0], *b = m[1], *c = m[2], *d = m[3], *e = m[4],  *f = m[5],
+                      *g = m[6], *h = m[7], *u = m[8], *v = m[9], *w = m[10], *x = m[11];
+        VECTORIZE_HINT
+        for (size_t k = 0; k < length; k++)
+            dst[k] |= a[k] | b[k] | c[k] | d[k] | e[k] | f[k] |
+                      g[k] | h[k] | u[k] | v[k] | w[k] | x[k];
+    }
+    // Only limits below PRESIEVE_MAX squared leave an incomplete group.
+    for (; i < rp->count; i++) {
+        const uint8_t* const m = rp->pos[i];
+        VECTORIZE_HINT
+        for (size_t k = 0; k < length; k++)
+            dst[k] |= m[k];
+    }
+    for (i = 0; i < rp->count; i++) {
+        const size_t at = (size_t)(rp->pos[i] - rp->data[i]) + PATTERN_BLOCK % rp->prime[i];
+        rp->pos[i] = rp->data[i] + (at >= rp->prime[i] ? at - rp->prime[i] : at);
+    }
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // BitArray
 // ---------------------------------------------------------------------------
@@ -224,8 +317,8 @@ static inline void ATTR_ALWAYS_INLINE presieve_block(uint8_t* PRIMEC_RESTRICT ds
         dst[k] = a[k] | b[k] | c[k] | d[k] | e[k] | f[k] | g[k] | h[k] | i[k] | j[k];
 }
 
-// Initialize the array with the multiples of 7 to 97 marked. Each byte is
-// written once. Every pass does this again, for its own newly allocated array.
+// Initialize the array with the multiples of 7 to PRESIEVE_MAX marked. Every
+// pass does this again, for its own newly allocated array.
 static void bitarray_presieve(BitArray* ba)
 {
     uint8_t* const dst   = ba->array;
@@ -248,6 +341,12 @@ static void bitarray_presieve(BitArray* ba)
         presieve_block(tail, m);
         memcpy(dst + pos, tail, total - pos);
     }
+#ifdef __aarch64__
+    RuntimePatterns rp;
+    patterns_init(&rp, (size_t)sqrt((double)ba->logicalSize));
+    for (pos = 0; pos < total; pos += PATTERN_BLOCK)
+        patterns_block(dst + pos, &rp, total - pos < PATTERN_BLOCK ? total - pos : PATTERN_BLOCK);
+#endif
 
     // The masks also mark the primes 7 to 97 themselves: clear those flags.
     // n=1 (bit 0 of byte 0) is not a prime.
@@ -262,6 +361,10 @@ static void bitarray_presieve(BitArray* ba)
         dst[k] &= (uint8_t)~own_flags[k];
     dst[0] |= F(1);
 #undef F
+#ifdef __aarch64__
+    for (int k = 0; k < rp.count; k++)   // the same for the primes found above
+        dst[rp.prime[k] / 30] &= (uint8_t)~WHEEL30_FLAG(rp.prime[k]);
+#endif
 }
 
 static void bitarray_destroy(BitArray* ba)
@@ -373,11 +476,11 @@ static void prime_sieve_run(prime_sieve* ps)
     const size_t bytes     = ps->bits.byteSize;
     const size_t qByte     = (size_t)(q / 30);
 
-    // The presieve covers the primes up to 97. Find all others in the sieve.
-    for (size_t byte_i = 97 / 30; byte_i <= qByte; byte_i++) {
+    // The presieve covers the primes up to PRESIEVE_MAX. Find all others in the sieve.
+    for (size_t byte_i = PRESIEVE_MAX / 30; byte_i <= qByte; byte_i++) {
         uint8_t primes = (uint8_t)(~arr[byte_i]);   // 1-bits = prime candidates
-        if (byte_i == 97 / 30)
-            primes &= (uint8_t)~WHEEL30_FLAG(97);
+        if (byte_i == PRESIEVE_MAX / 30)         // keep the flags above PRESIEVE_MAX
+            primes &= (uint8_t)~(2 * WHEEL30_FLAG(PRESIEVE_MAX) - 1);
         while (primes) {
             int bit_j  = __builtin_ctz((unsigned)primes);
             primes    &= (uint8_t)(primes - 1);      // clear lowest set bit
