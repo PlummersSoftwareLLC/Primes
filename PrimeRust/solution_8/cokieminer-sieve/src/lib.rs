@@ -288,54 +288,104 @@ fn initialize(size: SieveSize) -> Vec<u8> {
     composite
 }
 
-/// For p = 30*g + r, one wheel turn marks p*(p+d) for the eight
-/// candidate multipliers in [p, p+30). Sort by output bit so every
-/// lane has a fixed mask. The byte offset from floor(p*p/30) is
-/// g*d + floor(((r*r % 30) + r*d)/30), strictly less than p.
-const fn wheel_offsets() -> [[(usize, usize); 8]; 8] {
-    let mut rows = [[(0, 0); 8]; 8];
-    let mut i = 0;
-    while i < 8 {
-        let r = RESIDUES[i];
-        let mut j = 0;
-        while j < 8 {
-            let d = (RESIDUES[j] + 30 - r) % 30;
-            let product = r * (r + d);
-            let bit = MASKS[product % 30].trailing_zeros() as usize;
-            rows[i][bit] = (d, product / 30 - r * r / 30);
-            j += 1;
-        }
-        i += 1;
+// Inspired by the seven-turn loops in PlummersSoftwareLLC/Primes
+// PRs #1135 and #1136 and CokieMiner's original skip-by-seven streams.
+/// One turn visits multipliers 30*t + q in ascending order. For an
+/// odd prime p above 97 coprime to 30, the byte address is t*p + p*q/30
+/// and only p mod 30 and q determine the bit. The first turn includes
+/// p squared. Smaller multipliers in that turn are already composite
+/// when multiplied by p, so setting those bits again is harmless.
+fn mark_prime(composite: &mut [u8], group: usize, bit: usize) {
+    match bit {
+        0 => mark_class::<1>(composite, group),
+        1 => mark_class::<7>(composite, group),
+        2 => mark_class::<11>(composite, group),
+        3 => mark_class::<13>(composite, group),
+        4 => mark_class::<17>(composite, group),
+        5 => mark_class::<19>(composite, group),
+        6 => mark_class::<23>(composite, group),
+        _ => mark_class::<29>(composite, group),
     }
-    rows
 }
 
 #[allow(
     unsafe_code,
-    reason = "one range check bounds all eight offsets within a complete turn"
+    reason = "a single range check covers a complete wheel turn"
 )]
-fn mark_prime(composite: &mut [u8], group: usize, bit: usize) {
-    const OFFSETS: [[(usize, usize); 8]; 8] = wheel_offsets();
-    // The factor scan stops at floor(sqrt(limit)), so p*p fits.
-    // SieveSize also checks limit + 30*root, covering the final turn.
-    let prime = group * 30 + RESIDUES[bit];
-    let offsets = OFFSETS[bit].map(|(delta, carry)| group * delta + carry);
-    let mut base = prime * prime / 30;
-    while base + prime <= composite.len() {
-        for (lane, &offset) in offsets.iter().enumerate() {
-            // SAFETY: d <= 28 and p >= 97 imply floor(p*(p+d)/30)
-            // is less than floor(p*p/30) + p. The loop guard therefore
-            // covers all eight bytes, even when a turn ends at len.
-            unsafe { *composite.get_unchecked_mut(base + offset) |= 1 << lane };
-        }
-        base += prime;
+fn mark_class<const R: usize>(composite: &mut [u8], group: usize) {
+    let p = 30 * group + R;
+    // group*p <= p*p/30. The last turn adds at most p and each
+    // offset is smaller than p. SieveSize bounds all these sums.
+    let mut pos = group * p;
+    // floor(p*q/30) = group*q + floor(R*q/30). Keep this calculation
+    // outside the marking loop even when LLVM would rematerialize it.
+    let offsets = std::hint::black_box(RESIDUES.map(|q| group * q + R * q / 30));
+    let stop = composite.len().saturating_sub(offsets[7]);
+    let data = composite.as_mut_ptr();
+    // Seven turns contain 56 candidates, eight already handled by the
+    // presieve. A constant phase lets the compiler omit those writes.
+    macro_rules! turn {
+        ($phase:expr) => {{
+            for (lane, &q) in RESIDUES.iter().enumerate() {
+                if (30 * $phase + q) % 7 != 0 {
+                    // SAFETY: pos < stop and offsets are ascending, so
+                    // pos + offsets[lane] is strictly below composite.len().
+                    unsafe { *data.add(pos + offsets[lane]) |= MASKS[R * q % 30] };
+                }
+            }
+            pos += p;
+        }};
     }
-    // Only the final, partial turn needs individual bounds checks.
-    // Bits past the limit within the last byte are already masked.
-    for (lane, &offset) in offsets.iter().enumerate() {
-        if let Some(byte) = composite.get_mut(base + offset) {
-            *byte |= 1 << lane;
+    // Enter the first seven-turn cycle at the group containing p*p.
+    // All later cycles start at phase zero.
+    let mut phase = group % 7;
+    while pos < stop {
+        if phase == 0 {
+            turn!(0);
+            if pos >= stop {
+                break;
+            }
         }
+        if phase <= 1 {
+            turn!(1);
+            if pos >= stop {
+                break;
+            }
+        }
+        if phase <= 2 {
+            turn!(2);
+            if pos >= stop {
+                break;
+            }
+        }
+        if phase <= 3 {
+            turn!(3);
+            if pos >= stop {
+                break;
+            }
+        }
+        if phase <= 4 {
+            turn!(4);
+            if pos >= stop {
+                break;
+            }
+        }
+        if phase <= 5 {
+            turn!(5);
+            if pos >= stop {
+                break;
+            }
+        }
+        turn!(6);
+        phase = 0;
+    }
+    // The partial turn marks every in-range lane, even if already
+    // presieved. The final byte's padding bits are already set.
+    for (lane, &q) in RESIDUES.iter().enumerate() {
+        let Some(byte) = composite.get_mut(pos + offsets[lane]) else {
+            break;
+        };
+        *byte |= MASKS[R * q % 30];
     }
 }
 
