@@ -62,7 +62,7 @@ Also, running the sieves in parallel in different threads in an embarrassingly p
 5760of30030_epar - Implementation writing bits in style (2), embarrassingly parallel
 
 8of30_msubra_extend - Contributed by msubra. An 8-of-30 wheel implementation
-with two additional optimizations over the standard 8-of-30 approach:
+with these additional optimizations over the standard 8-of-30 approach:
 
 1. **Fused presieve**: the multiples of the wheel primes 7 to 97 are marked with
    ten periodic masks, each for two or three of those primes. Every mask byte is
@@ -78,7 +78,14 @@ with two additional optimizations over the standard 8-of-30 approach:
    presieve has already marked. Only the start of a turn is compared with the end
    of the flags: the array has room after them, so the last turn needs no checks.
 
-Both were contributed by ssnozenoszka-code. They replace the earlier 17017-byte
+3. **Run-time patterns** (aarch64 only): the primes from 101 to 227 are marked
+   with patterns as well. Every pass finds these primes with the presieve masks,
+   builds their patterns in its own memory, and ORs them into the array in blocks
+   of 1024 bytes. The per-residue marking then starts after 227. On x86 this did
+   not pay off, so there it is left out.
+
+The first two were contributed by ssnozenoszka-code, the third by ddtraveller.
+The first two replace the earlier 17017-byte
 template and the periodic tiles for primes up to 143, the aligned version of which
 was contributed by bilbs84. Leaving out the
 multiples of 7 was done before by CokieMiner in PrimeRust/solution_8. Combining
@@ -177,6 +184,27 @@ msubra_8of30_extend;3763230;5.00546;32;algorithm=wheel,faithful=yes,bits=1
 ```
 
 The sections below precede this change.
+
+#### Run-time patterns on aarch64
+
+Docker images built from this Dockerfile (GCC 13.3), without and with the run-time
+patterns, on an NVIDIA DGX Spark (10 Cortex-X925 and 10 Cortex-A725 cores). Medians
+of three alternating five-second runs, in passes per second over all threads. The
+single thread was pinned to a Cortex-X925 core.
+
+| Threads | Without | With | Improvement |
+|--------:|--------:|-----:|------------:|
+| 1 | 31,800 | 38,640 | +21.5% |
+| 20 | 515,236 | 575,496 | +11.7% |
+
+The patterns are tuned for the Cortex-X925 and a limit of 1,000,000. On a single
+Cortex-A725 core they are 3% slower than without. On the Cortex-X925 they are 15%
+slower at a limit of 100,000, 12% faster at 10 million and 10% faster at 100 million.
+
+```text
+msubra_8of30_extend;193239;5.00108;1;algorithm=wheel,faithful=yes,bits=1
+msubra_8of30_extend;2878538;5.00121;20;algorithm=wheel,faithful=yes,bits=1
+```
 
 ### msubra_8of30_extend — aligned small-factor marking
 
