@@ -1,6 +1,6 @@
 // Writes Markers.Generated.cs, the word loops and the "extreme" loops of the sieve.
 //
-//   dotnet run --file tools/GenMarkers.cs -- <output file> [denseMax] [safe] [classic]
+//   dotnet run --file tools/GenMarkers.cs -- <output file> [denseMax] [safe] [classic] [compound]
 //
 // "safe" and "classic" are explained where they are read, below.
 //
@@ -31,6 +31,11 @@ bool classic = args.Skip(2).Contains("classic");
 bool nintSparse = !classic;
 bool refDense = !classic;
 bool x2 = !classic;
+// A mark written as "x |= m" compiles to two instructions, "lea r, [base + offset]" and
+// "or byte [r], m": the JIT computes the address once for the read and the write. Written as a
+// read into a local and a write of the result it compiles to the one "or byte [base + offset], m".
+// "compound" writes the "|=" form, byte for byte the file this generator wrote before.
+bool compound = classic || args.Skip(2).Contains("compound");
 
 var sb = new StringBuilder();
 sb.Append($$"""
@@ -101,7 +106,11 @@ for (int p = 3; p <= denseMax; p += 2)
             m++;
         if (m - first == 1)
         {
-            sb.Append($"            {W(word)} |= 1UL << {(h + first * p) & 63};\n");
+            if (compound)
+                sb.Append($"            {W(word)} |= 1UL << {(h + first * p) & 63};\n");
+            else
+                sb.Append($"            {(declared ? "" : "ulong ")}v = {W(word)}; {W(word)} = v | (1UL << {(h + first * p) & 63});\n");
+            declared |= !compound;
             continue;
         }
         sb.Append($"            {(declared ? "" : "ulong ")}v = {W(word)};\n");
@@ -145,7 +154,7 @@ for (int pm = 1; pm < 8; pm += 2)
             """);
         if (unsafeSparse && nintSparse)
         {
-            AppendNintSparse(sb, pm, r, x2);
+            AppendNintSparse(sb, pm, r, x2, compound);
             continue;
         }
         for (int k = 1; k < 8; k++)
@@ -213,13 +222,13 @@ sb.Append("""
     """);
 
 File.WriteAllText(output, sb.ToString());
-Console.WriteLine($"wrote {output} (dense 3..{denseMax}{(unsafeSparse ? ", unsafe sparse" : "")}{(classic ? ", classic" : "")})");
+Console.WriteLine($"wrote {output} (dense 3..{denseMax}{(unsafeSparse ? ", unsafe sparse" : "")}{(classic ? ", classic" : compound ? ", compound" : "")})");
 return;
 
 // The sparse loop with native-sized offsets and index, so each mark is one
 // "or byte [base + offset], imm" with no sign extension. With x2 the loop marks two
 // rounds (sixteen multiples) per iteration while both fit, then single rounds.
-static void AppendNintSparse(StringBuilder sb, int pm, int r, bool x2)
+static void AppendNintSparse(StringBuilder sb, int pm, int r, bool x2, bool compound)
 {
     for (int k = 1; k < 8; k++)
         sb.Append($"        nint o{k} = ({r} + {k} * p) >> 3;\n");
@@ -238,9 +247,14 @@ static void AppendNintSparse(StringBuilder sb, int pm, int r, bool x2)
         for (int k = 0; k < 8; k++)
         {
             int bit = (r + k * pm) & 7;
-            sb.Append(k == 0 ? $"            {at} |= 1 << {bit};\n" : $"            Unsafe.Add(ref {at}, o{k}) |= 1 << {bit};\n");
+            string target = k == 0 ? at : $"Unsafe.Add(ref {at}, o{k})";
+            sb.Append(compound
+                ? $"            {target} |= 1 << {bit};\n"
+                : $"            v = {target}; {target} = (byte)(v | {1 << bit});\n");
         }
     }
+    if (!compound)
+        sb.Append("        byte v;\n");
     if (x2)
     {
         sb.Append("""

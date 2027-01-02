@@ -36,9 +36,11 @@ public sealed class SieveHybrid : ISieve
             throw new PlatformNotSupportedException("The sieve assumes a little-endian machine.");
     }
 
-    // Factors up to this are marked with vectors. 79 measured the same with 256-bit
-    // vectors; with 512-bit ones 129 measured the same as 95.
-    public const int DefaultVectorDenseMax = 95;
+    // Factors up to this are marked with vectors. A vector sweep costs about the same for
+    // every factor, and the other loops get cheaper as the factor grows. With 512-bit
+    // vectors they met near 199 on a Ryzen 9 9950X, and a pass took the same time with
+    // this anywhere from 151 to 199. With 256-bit vectors 151 was no faster than 95.
+    public static int DefaultVectorDenseMax => Vector512.IsHardwareAccelerated ? 173 : 95;
 
     // Room for the vector masks of the segmented run, in words. A factor gets a mask
     // only while there is room left, so nothing here depends on which factors turn up.
@@ -56,7 +58,11 @@ public sealed class SieveHybrid : ISieve
     private readonly int _length;
     private bool _segmented;
 
-    public SieveHybrid(int size, int vectorDenseMax = DefaultVectorDenseMax)
+    public SieveHybrid(int size) : this(size, DefaultVectorDenseMax)
+    {
+    }
+
+    public SieveHybrid(int size, int vectorDenseMax)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(size);
         ArgumentOutOfRangeException.ThrowIfNegative(vectorDenseMax);
@@ -99,10 +105,12 @@ public sealed class SieveHybrid : ISieve
             if (start >= limit)
                 break;
 
-            if (factor <= _vectorMax)
-                MarkDenseVector(bytes, words, factor, start, _length * 8);
-            else
+            if (factor > _vectorMax)
                 MarkScalar(bytes, words, factor, start, limit);
+            else if (factor > 64 && HasComputedMasks)
+                MarkDenseComputed512(bytes, words, factor, start, _length * 8);
+            else
+                MarkDenseVector(bytes, words, factor, start, _length * 8);
         }
         return this;
     }
@@ -136,6 +144,8 @@ public sealed class SieveHybrid : ISieve
         Span<int> maskAt = maxFactors <= 1024 ? stackalloc int[maxFactors] : new int[maxFactors];
         int maskUsed = 0;
         int vectorCount = 0;
+        // Then the factors the computed masks take, then the rest.
+        int computedEnd = 0;
 
         // The first factors found share one pattern. Each marks only the seed, the first
         // SeedBits bits, while the product of their periods stays within PatternBits;
@@ -153,7 +163,9 @@ public sealed class SieveHybrid : ISieve
 
             for (int f = 0; f < vectorCount; f++)
                 next[f] = MarkDenseVector(bytes, words, factors[f], next[f], vectorEnd, maskStore.Slice(maskAt[f], MaskLength(factors[f])));
-            for (int f = vectorCount; f < found; f++)
+            for (int f = vectorCount; f < computedEnd; f++)
+                next[f] = MarkDenseComputed512(bytes, words, factors[f], next[f], vectorEnd);
+            for (int f = Math.Max(vectorCount, computedEnd); f < found; f++)
                 next[f] = MarkScalar(bytes, words, factors[f], next[f], end);
 
             while (searching)
@@ -205,6 +217,11 @@ public sealed class SieveHybrid : ISieve
                     maskAt[vectorCount++] = maskUsed;
                     maskUsed += MaskLength(factor);
                     next[found] = MarkDenseVector(bytes, words, factor, start, vectorEnd, masks);
+                }
+                else if (factor <= _vectorMax && factor > 64 && HasComputedMasks)
+                {
+                    next[found] = MarkDenseComputed512(bytes, words, factor, start, vectorEnd);
+                    computedEnd = found + 1;
                 }
                 else
                 {
@@ -430,6 +447,84 @@ public sealed class SieveHybrid : ISieve
         }
         for (r = 0; v < v1; v++, r++)
             vectors[v] |= masks[r];
+
+        int gap = (v1 << 9) - idx;
+        idx += (gap + factor - 1) / factor * factor;
+        return MarkEach(bytes, factor, idx, limit);
+    }
+
+    static bool HasComputedMasks => System.Runtime.Intrinsics.X86.Avx512F.IsSupported && Vector512.IsHardwareAccelerated;
+
+    // Factors above 64 with AVX-512, without a table of masks. A 64-bit lane then holds at
+    // most one multiple, so the mask of a vector is 1 shifted left, in each lane, by the
+    // distance from the lane's first bit to its next multiple; a distance of 64 or more
+    // shifts the bit out and leaves the lane empty. From one vector to the next every
+    // distance drops by 512, modulo the factor. Four chains of distances, one for every
+    // fourth vector each, so that a step does not wait for the step before it.
+    internal static int MarkDenseComputed512(Span<byte> bytes, Span<ulong> words, int factor, int idx, int limit)
+    {
+        int v0 = idx >> 9;
+        int v1 = limit >> 9;
+        if (v0 >= v1)
+            return MarkEach(bytes, factor, idx, limit);
+
+        // idx is a multiple, so the distances of vector v0 follow from it.
+        Span<ulong> lanes = stackalloc ulong[8];
+        for (int i = 0; i < 8; i++)
+        {
+            int distance = (idx - (v0 << 9) - 64 * i) % factor;
+            lanes[i] = (ulong)(distance < 0 ? distance + factor : distance);
+        }
+        uint p = (uint)factor;
+        Vector512<ulong> one = Vector512<ulong>.One;
+        // A step: the distance minus the step, or plus the factor where that went below zero.
+        // Of the two candidates the wrapped one is huge, so the unsigned minimum is the right one.
+        Vector512<ulong> down1 = Vector512.Create((ulong)(512 % p));
+        Vector512<ulong> up1 = Vector512.Create((ulong)(p - 512 % p));
+        Vector512<ulong> down = Vector512.Create((ulong)(2048 % p));
+        Vector512<ulong> up = Vector512.Create((ulong)(p - 2048 % p));
+        Vector512<ulong> a = Vector512.Create<ulong>(lanes);
+
+        int v = v0;
+        if ((idx & 511) >= factor)
+        {
+            // Multiples lie below idx in the first vector: its words from idx on, without
+            // the bits below idx.
+            Span<ulong> m = stackalloc ulong[8];
+            System.Runtime.Intrinsics.X86.Avx512F.ShiftLeftLogicalVariable(one, a).CopyTo(m);
+            int w = idx >> 6;
+            words[w] |= m[w & 7] & (ulong.MaxValue << (idx & 63));
+            while ((++w & 7) != 0)
+                words[w] |= m[w & 7];
+            v++;
+            a = Vector512.Min(a - down1, a + up1);
+        }
+        Vector512<ulong> b = Vector512.Min(a - down1, a + up1);
+        Vector512<ulong> c = Vector512.Min(b - down1, b + up1);
+        Vector512<ulong> e = Vector512.Min(c - down1, c + up1);
+
+        // One range check for the run; the loop below stays inside it.
+        Span<Vector512<ulong>> run = MemoryMarshal.Cast<ulong, Vector512<ulong>>(words).Slice(v, v1 - v);
+        ref Vector512<ulong> d = ref MemoryMarshal.GetReference(run);
+        nint fours = run.Length & ~3;
+        nint k = 0;
+        for (; k < fours; k += 4)
+        {
+            Unsafe.Add(ref d, k) |= System.Runtime.Intrinsics.X86.Avx512F.ShiftLeftLogicalVariable(one, a);
+            Unsafe.Add(ref d, k + 1) |= System.Runtime.Intrinsics.X86.Avx512F.ShiftLeftLogicalVariable(one, b);
+            Unsafe.Add(ref d, k + 2) |= System.Runtime.Intrinsics.X86.Avx512F.ShiftLeftLogicalVariable(one, c);
+            Unsafe.Add(ref d, k + 3) |= System.Runtime.Intrinsics.X86.Avx512F.ShiftLeftLogicalVariable(one, e);
+            a = Vector512.Min(a - down, a + up);
+            b = Vector512.Min(b - down, b + up);
+            c = Vector512.Min(c - down, c + up);
+            e = Vector512.Min(e - down, e + up);
+        }
+        if (k < run.Length)
+            Unsafe.Add(ref d, k) |= System.Runtime.Intrinsics.X86.Avx512F.ShiftLeftLogicalVariable(one, a);
+        if (k + 1 < run.Length)
+            Unsafe.Add(ref d, k + 1) |= System.Runtime.Intrinsics.X86.Avx512F.ShiftLeftLogicalVariable(one, b);
+        if (k + 2 < run.Length)
+            Unsafe.Add(ref d, k + 2) |= System.Runtime.Intrinsics.X86.Avx512F.ShiftLeftLogicalVariable(one, c);
 
         int gap = (v1 << 9) - idx;
         idx += (gap + factor - 1) / factor * factor;
