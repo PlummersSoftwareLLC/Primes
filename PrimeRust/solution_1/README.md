@@ -225,8 +225,10 @@ composite strides. The current bitmap determines which ones get used.
 
 For larger factors on little-endian targets, eight strikes advance exactly
 one factor's worth of bytes, so the bit masks repeat. The sieve alternates
-the traversal direction of complete groups between successive factors to
-reuse recently touched cache lines. Big-endian targets mark large factors
+the direction of traversal between successive factors. On a backward scan,
+it marks the partial group at the high end first, then visits the complete
+groups in reverse order. This avoids jumping back to the high end just
+before the next forward scan. Big-endian targets mark large factors
 directly in the words.
 
 ### Running the ShortyCM base sieve
@@ -246,14 +248,27 @@ The default run uses one worker and then the available parallelism if greater
 than one. Each worker completes independent sieves. To select a single run,
 pass the limit and worker count, e.g. `cargo run --release -p shortycm-base-sieve -- 1000000 8`.
 
+### Effect of marking the partial group first on backward scans
+
+Median passes per second on a Core i9-12900KS under WSL 2 using the same
+Dockerfile for both revisions. Each configuration ran six times for five
+seconds at 1,000,000. The run order varied across rounds. Each worker's
+final sieve contained 78,498 primes. Percentages compare unrounded medians.
+
+| Workers | First commit (a75a13b) | Updated | Change |
+| ---: | ---: | ---: | ---: |
+| 1 | 23,607 | 23,943 | +1.42% |
+| 8 | 179,545 | 187,396 | +4.37% |
+| 24 | 165,822 | 168,307 | +1.50% |
+
 ### Sample output
 
-Docker on a Core i9-12900KS under WSL. After timing, the program checked
-each worker's final bitmap and found 78,498 primes up to 1,000,000.
+The first round of the updated version produced these results.
 
 ```log
-ShortyCM_rust_base;114925;5.000108579;1;algorithm=base,faithful=yes,bits=1
-ShortyCM_rust_base;832074;5.000634462;24;algorithm=base,faithful=yes,bits=1
+ShortyCM_rust_base;118101;5.000098474;1;algorithm=base,faithful=yes,bits=1
+ShortyCM_rust_base;922890;5.000240079;8;algorithm=base,faithful=yes,bits=1
+ShortyCM_rust_base;841703;5.000900398;24;algorithm=base,faithful=yes,bits=1
 ```
 
 # Configuration

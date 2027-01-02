@@ -80,23 +80,34 @@ fn sparse<const R: usize>(bytes: &mut [u8], p: usize, back: bool) {
             }
         }
     };
+    // The partial group starts at the same bit phase as the first group.
+    // Visit it first on backward scans and last on forward scans.
+    let finish = |at: usize| {
+        let mut i = at * 8 + first % 8;
+        while i < bytes.len() * 8 {
+            // SAFETY: i / 8 is inside the bitmap while the loop condition holds.
+            unsafe { *data.add(i / 8) |= 1 << (i % 8) };
+            i += p;
+        }
+    };
     if last < bytes.len() {
         let end = bytes.len() - (last - pos);
         let groups = 1 + (end - 1 - pos) / p;
         let stride = if back { p.wrapping_neg() } else { p };
         let mut cur = if back { pos + (groups - 1) * p } else { pos };
         pos += groups * p;
+        if back {
+            finish(pos);
+        }
         for _ in 0..groups {
             mark(cur);
             cur = cur.wrapping_add(stride);
         }
+    } else if back {
+        finish(pos);
     }
-    // Advancing p bytes consumes eight strikes and preserves the phase.
-    // The final partial group can include word padding, masked in new().
-    let mut i = pos * 8 + first % 8;
-    while i < bytes.len() * 8 {
-        bytes[i / 8] |= 1 << (i % 8);
-        i += p;
+    if !back {
+        finish(pos);
     }
 }
 
@@ -107,7 +118,7 @@ impl Sieve {
         let mut composite = vec![0u64; bits.div_ceil(64)];
         let root = limit.isqrt();
         // Start the next factor near the cache lines touched most recently.
-        // Only the order of whole groups changes, never factor discovery.
+        // Only the order of marking changes, never factor discovery.
         let mut back = true;
         for p in (3..=root).step_by(2) {
             if composite[p / 128] & (1u64 << ((p / 2) % 64)) != 0 {
